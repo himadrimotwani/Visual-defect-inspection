@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+data/
+outputs/
+*.tar.xz
+*.pt
+*.pth
+.DS_Store
