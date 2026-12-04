@@ -1,0 +1,86 @@
+# MVTec AD Visual Defect Inspection Demo (`bottle`)
+
+A lightweight, reproducible PyTorch baseline and interactive inspection demo for industrial visual defect detection on the **MVTec AD `bottle`** category.
+
+## Problem
+
+Industrial visual inspection systems are typically trained only on **normal (defect-free)** product images because defects are rare and diverse. A key operational risk is that a threshold calibrated on clean normal images can break when factory conditions drift—**blur** can hide small defects, while **lighting changes** can cause normal parts to be falsely rejected (spiking the false-reject rate).
+
+This project:
+1. Fits a PyTorch patch-wise Mahalanobis baseline (`PatchMahalanobisInspector`) on normal `bottle` training images (`train_fit`).
+2. Calibrates the anomaly decision threshold on a held-out normal validation split (`val_good`, 95th percentile) **without touching the final test set**.
+3. Scores test images, renders spatial anomaly heatmaps, and surfaces representative false positives and missed defects.
+4. Compares image-level detection quality and false-reject rate across the original images and controlled blur and lighting perturbations.
+
+## Quickstart
+
+### 1. Environment
+
+Requires Python 3.11+ with `torch`, `numpy`, `pillow`, `scikit-learn`, and `streamlit` (see `pyproject.toml`).
+
+### 2. Download MVTec AD (`bottle`)
+
+```bash
+python3 -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='foersben/mvtec-ad', repo_type='dataset', allow_patterns='bottle/**', local_dir='data/mvtec_ad')"
+```
+
+### 3. Run the Reproducible Evaluation
+
+Fits the baseline on `train_fit` (167 normal images), calibrates the threshold on `val_good` (42 normal images), evaluates all 83 test images across 6 conditions, and writes `outputs/baseline.pt`, `outputs/metrics.json`, and `outputs/examples/*.png`:
+
+```bash
+PYTHONPATH=src python3 -m inspect_demo.evaluate
+```
+
+### 4. Launch the Interactive Demo
+
+```bash
+streamlit run app.py
+```
+
+The demo includes one-click presets to inspect:
+- **Normal Image (Pass)** — `test/good/000.png` under `original`
+- **Real Defect (Detected)** — `test/broken_large/000.png` under `original`
+- **Lighting Change (False Positive)** — `test/good/000.png` under `lighting_bright`
+- **Missed Defect (Original)** — `test/contamination/019.png` under `original`
+
+### 5. Run Tests (Synthetic Unit/Integration Suite)
+
+Unit and integration tests use deterministic synthetic images (separate from the measured MVTec AD results below):
+
+```bash
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+```
+
+## Example Walkthrough
+
+Using the calibrated threshold `4.606` (95th percentile of `val_good`, zero test-set leakage):
+- **Normal bottle (`test/good/000.png`, `original`)**: scores `3.529` -> **PASS**.
+- **Broken bottle (`test/broken_large/000.png`, `original`)**: scores `7.152` -> **REJECT**, with the heatmap highlighting the fractured region.
+- **Same normal bottle under brighter lighting (`test/good/000.png`, `lighting_bright`)**: scores `9.643` -> **FALSE POSITIVE**, because global brightness and contrast shifts push normal patch statistics outside the training distribution.
+- **Subtle contamination (`test/contamination/019.png`, `original`)**: scores `3.240` -> **MISSED DEFECT**, as the localized blemish is below the `4.606` threshold.
+
+## Measured Results (MVTec AD `bottle`)
+
+All numbers below are **measured** on `data/mvtec_ad/bottle` (`train_fit=167`, `val_good=42`, `test=83` [20 good, 63 defective]) at fixed threshold `4.6057`:
+
+| Condition | AUROC | AP | False-Reject Rate (FRR) | True-Positive Rate (TPR) |
+| --- | ---: | ---: | ---: | ---: |
+| `original` | 0.989 | 0.997 | 0.000 (0/20) | 0.921 (miss 5/63) |
+| `blur_mild` (radius=2.0) | 0.988 | 0.996 | 0.000 (0/20) | 0.873 (miss 8/63) |
+| `blur_strong` (radius=4.0) | 0.961 | 0.989 | 0.050 (1/20) | 0.857 (miss 9/63) |
+| `lighting_bright` (1.40x, contrast 0.90) | 0.937 | 0.982 | 1.000 (20/20) | 1.000 (miss 0/63) |
+| `lighting_dark` (0.60x, contrast 0.90) | 0.692 | 0.860 | 1.000 (20/20) | 1.000 (miss 0/63) |
+| `lighting_uneven` (ramp ±0.45) | 0.724 | 0.919 | 1.000 (20/20) | 1.000 (miss 0/63) |
+
+**Representative Failure Cases (from `outputs/metrics.json`):**
+- **Missed defects (`original`)**: `test/contamination/019.png` (`3.240`), `test/broken_small/005.png` (`3.699`), `test/contamination/003.png` (`3.703`).
+- **False positives (`blur_strong`)**: `test/good/019.png` (`4.762`).
+- **False positives (`lighting_bright` / `lighting_dark` / `lighting_uneven`)**: all 20/20 `test/good` images exceed `4.6057` (`FRR = 1.000`).
+
+## Known Limitations
+
+- **Lighting sensitivity**: Because the baseline models raw local RGB/edge statistics per spatial location without photometric normalization or domain-invariant pretrained features, global or uneven illumination changes immediately trigger false rejects.
+- **Spatial alignment assumption**: Per-location Gaussian modeling assumes centered, consistently oriented objects (true for MVTec AD `bottle`, but brittle for unaligned parts).
+- **Blur attenuation of small defects**: Downsampling to `256x256` and `32x32` patch grids smooths fine defects, and additional Gaussian blur increases missed defects from `5/63` to `9/63`.
+- **Single-category scope**: Evaluated only on `bottle`; other MVTec AD categories with rotation or texture variation (e.g., `hazelnut`, `screw`) are not yet tested.
