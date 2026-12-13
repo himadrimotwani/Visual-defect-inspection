@@ -26,9 +26,10 @@ def pil_to_tensor(image: Image.Image, image_size: int = 256) -> torch.Tensor:
 class MultiScalePatchExtractor(nn.Module):
     """Fixed PyTorch filter bank extracting color, texture, and edge descriptors."""
 
-    def __init__(self, grid_size: int = 32) -> None:
+    def __init__(self, grid_size: int = 32, normalize_lighting: bool = False) -> None:
         super().__init__()
         self.grid_size = grid_size
+        self.normalize_lighting = normalize_lighting
 
         sobel_x = torch.tensor(
             [[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]],
@@ -47,6 +48,14 @@ class MultiScalePatchExtractor(nn.Module):
     @torch.no_grad()
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Return patch feature tensor of shape (B, D, grid_size, grid_size)."""
+        if self.normalize_lighting:
+            # Factor out global brightness/contrast and smooth illumination gradients.
+            local_bg = F.avg_pool2d(x, kernel_size=31, stride=1, padding=15)
+            x = x / torch.clamp(local_bg, min=0.05)
+            mean = x.mean(dim=(2, 3), keepdim=True)
+            std = x.std(dim=(2, 3), keepdim=True)
+            x = (x - mean) / torch.clamp(std, min=1e-4)
+
         # Local color mean and local standard deviation (5x5 window)
         mean_5 = F.avg_pool2d(x, kernel_size=5, stride=1, padding=2)
         sq_mean_5 = F.avg_pool2d(x * x, kernel_size=5, stride=1, padding=2)
@@ -87,12 +96,16 @@ class PatchMahalanobisInspector:
         grid_size: int = 32,
         reg_eps: float = 1e-3,
         top_k_fraction: float = 0.02,
+        normalize_lighting: bool = False,
     ) -> None:
         self.image_size = image_size
         self.grid_size = grid_size
         self.reg_eps = reg_eps
         self.top_k_fraction = top_k_fraction
-        self.extractor = MultiScalePatchExtractor(grid_size=grid_size)
+        self.normalize_lighting = normalize_lighting
+        self.extractor = MultiScalePatchExtractor(
+            grid_size=grid_size, normalize_lighting=normalize_lighting
+        )
         self.extractor.eval()
 
         self.mean: torch.Tensor | None = None  # (G*G, D)
@@ -194,6 +207,7 @@ class PatchMahalanobisInspector:
                 "grid_size": self.grid_size,
                 "reg_eps": self.reg_eps,
                 "top_k_fraction": self.top_k_fraction,
+                "normalize_lighting": self.normalize_lighting,
                 "mean": self.mean,
                 "inv_cov": self.inv_cov,
                 "threshold": self.threshold,
@@ -210,6 +224,7 @@ class PatchMahalanobisInspector:
             grid_size=int(state["grid_size"]),
             reg_eps=float(state["reg_eps"]),
             top_k_fraction=float(state["top_k_fraction"]),
+            normalize_lighting=bool(state.get("normalize_lighting", False)),
         )
         obj.mean = state["mean"]
         obj.inv_cov = state["inv_cov"]

@@ -78,6 +78,21 @@ All numbers below are **measured** on `data/mvtec_ad/bottle` (`train_fit=167`, `
 - **False positives (`blur_strong`)**: `test/good/019.png` (`4.762`).
 - **False positives (`lighting_bright` / `lighting_dark` / `lighting_uneven`)**: all 20/20 `test/good` images exceed `4.6057` (`FRR = 1.000`).
 
+### Lighting-Normalized Mode (`--normalize-lighting`)
+
+Measured on the same `bottle` splits (`threshold = 7.1256` from `val_good`) using local illumination division + per-image channel z-normalization (`PYTHONPATH=src python3 -m inspect_demo.evaluate --normalize-lighting`):
+
+| Condition | AUROC | AP | False-Reject Rate (FRR) | True-Positive Rate (TPR) |
+| --- | ---: | ---: | ---: | ---: |
+| `original` | 0.994 | 0.998 | 0.000 | 0.984 |
+| `blur_mild` | 0.991 | 0.998 | 0.000 | 0.968 |
+| `blur_strong` | 0.985 | 0.996 | 0.000 | 0.968 |
+| `lighting_bright` | 0.938 | 0.981 | 1.000 | 1.000 |
+| `lighting_dark` | 0.990 | 0.997 | 0.000 | 0.937 |
+| `lighting_uneven` | 0.997 | 0.999 | 0.150 | 1.000 |
+
+Note: `lighting_bright` (1.40x) still triggers false rejects because the bright white background (`~240`) clips at `255`, altering highlight ratios nonlinearly; `lighting_dark` (`FRR 1.000 -> 0.000`) and `lighting_uneven` (`FRR 1.000 -> 0.150`) improve dramatically.
+
 ## Known Limitations
 
 - **Lighting sensitivity**: Because the baseline models raw local RGB/edge statistics per spatial location without photometric normalization or domain-invariant pretrained features, global or uneven illumination changes immediately trigger false rejects.

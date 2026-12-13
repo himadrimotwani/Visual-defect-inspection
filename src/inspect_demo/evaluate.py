@@ -153,6 +153,7 @@ def run_evaluation(
     output_dir: Path = Path("outputs"),
     val_fraction: float = 0.2,
     quantile: float = 0.95,
+    normalize_lighting: bool = False,
 ) -> dict[str, object]:
     """Fit baseline, calibrate threshold on val_good, and evaluate all conditions."""
     train_fit, val_good, test_samples = load_mvtec_category(
@@ -160,7 +161,9 @@ def run_evaluation(
         category=category,
         val_fraction=val_fraction,
     )
-    inspector = PatchMahalanobisInspector().fit([s.path for s in train_fit])
+    inspector = PatchMahalanobisInspector(normalize_lighting=normalize_lighting).fit(
+        [s.path for s in train_fit]
+    )
     threshold = inspector.calibrate_threshold([s.path for s in val_good], quantile=quantile)
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -176,6 +179,7 @@ def run_evaluation(
 
     report = {
         "category": category,
+        "normalize_lighting": normalize_lighting,
         "splits": {
             "train_fit": len(train_fit),
             "val_good": len(val_good),
@@ -204,6 +208,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=Path, default=Path("outputs"))
     parser.add_argument("--val-fraction", type=float, default=0.2)
     parser.add_argument("--quantile", type=float, default=0.95)
+    parser.add_argument(
+        "--normalize-lighting",
+        action="store_true",
+        help="Apply local illumination + channel z-normalization before feature extraction.",
+    )
     args = parser.parse_args(argv)
 
     report = run_evaluation(
@@ -212,6 +221,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         output_dir=args.output_dir,
         val_fraction=args.val_fraction,
         quantile=args.quantile,
+        normalize_lighting=args.normalize_lighting,
     )
 
     print(

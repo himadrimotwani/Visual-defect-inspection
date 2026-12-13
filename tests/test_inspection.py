@@ -106,6 +106,38 @@ class InspectionTests(unittest.TestCase):
             self.assertAlmostEqual(reloaded_res.score, defect_res.score, places=5)
             self.assertEqual(overlay.size, (128, 128))
 
+    def test_lighting_normalized_mode_resists_dark_lighting_shift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            train_paths = []
+            for i in range(6):
+                p = root / f"train_{i}.png"
+                _make_synthetic_bottle(p, defect=False)
+                train_paths.append(p)
+
+            base_insp = PatchMahalanobisInspector(
+                image_size=128, grid_size=16, normalize_lighting=False
+            ).fit(train_paths)
+            norm_insp = PatchMahalanobisInspector(
+                image_size=128, grid_size=16, normalize_lighting=True
+            ).fit(train_paths)
+
+            with Image.open(train_paths[0]) as normal_img:
+                base_dark = base_insp.score_image(
+                    normal_img, DEFAULT_PERTURBATIONS["lighting_dark"]
+                ).score
+                norm_orig = norm_insp.score_image(normal_img).score
+                norm_dark = norm_insp.score_image(
+                    normal_img, DEFAULT_PERTURBATIONS["lighting_dark"]
+                ).score
+
+            self.assertLess(abs(norm_dark - norm_orig), base_dark)
+
+            ckpt = root / "norm.pt"
+            norm_insp.save(ckpt)
+            reloaded = PatchMahalanobisInspector.load(ckpt)
+            self.assertTrue(reloaded.normalize_lighting)
+
 
 if __name__ == "__main__":
     unittest.main()
