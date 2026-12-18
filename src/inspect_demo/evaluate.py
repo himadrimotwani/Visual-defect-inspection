@@ -31,6 +31,25 @@ class SamplePrediction:
 
 
 @dataclass(frozen=True)
+class DefectTypeMetrics:
+    """Evaluation metrics for one defect type against normal test images."""
+
+    defect_type: str
+    count: int
+    detected: int
+    missed: int
+    true_positive_rate: float
+    auroc: float | None
+    average_precision: float | None
+    pixel_auroc: float | None
+    best_pixel_iou: float | None
+    thresholded_pixel_iou: float | None
+    mean_score: float
+    min_score: float
+    max_score: float
+
+
+@dataclass(frozen=True)
 class ConditionMetrics:
     """Image-level evaluation metrics for one perturbation condition."""
 
@@ -51,6 +70,7 @@ class ConditionMetrics:
     pixel_evaluated_count: int
     representative_false_positives: list[dict[str, object]]
     representative_missed_defects: list[dict[str, object]]
+    per_defect_type: list[DefectTypeMetrics]
 
 
 def _load_ground_truth_mask(sample: Sample, target_hw: tuple[int, int]) -> np.ndarray | None:
@@ -114,6 +134,79 @@ def compute_pixel_metrics(
     }
 
 
+def compute_defect_type_breakdown(
+    predictions: Sequence[SamplePrediction],
+    pixel_by_sample_id: dict[str, tuple[np.ndarray, np.ndarray]] | None = None,
+    threshold: float = 0.0,
+) -> list[DefectTypeMetrics]:
+    """Compute per-defect-type detection and localization metrics vs. normal test images."""
+    normals = [p for p in predictions if p.label == 0]
+    defects = [p for p in predictions if p.label == 1]
+    defect_types = sorted({p.defect_type for p in defects})
+
+    normal_scores = [p.score for p in normals]
+    normal_pixels = (
+        [pixel_by_sample_id[p.sample_id] for p in normals if p.sample_id in pixel_by_sample_id]
+        if pixel_by_sample_id
+        else []
+    )
+
+    breakdown: list[DefectTypeMetrics] = []
+    for defect_type in defect_types:
+        subset = [p for p in defects if p.defect_type == defect_type]
+        scores = [p.score for p in subset]
+        detected = sum(1 for p in subset if p.predicted_anomaly)
+        missed = len(subset) - detected
+        tpr = detected / len(subset) if subset else 0.0
+
+        if normals and subset:
+            pair_labels = [0] * len(normals) + [1] * len(subset)
+            pair_scores = normal_scores + scores
+            auroc: float | None = float(roc_auc_score(pair_labels, pair_scores))
+            ap: float | None = float(average_precision_score(pair_labels, pair_scores))
+        else:
+            auroc = None
+            ap = None
+
+        subset_pixels = (
+            [pixel_by_sample_id[p.sample_id] for p in subset if p.sample_id in pixel_by_sample_id]
+            if pixel_by_sample_id
+            else []
+        )
+        if subset_pixels:
+            combined_pixels = normal_pixels + subset_pixels
+            pixel_stats = compute_pixel_metrics(
+                np.stack([target for target, _ in combined_pixels], axis=0),
+                np.stack([score_map for _, score_map in combined_pixels], axis=0),
+                threshold=threshold,
+            )
+        else:
+            pixel_stats = {
+                "pixel_auroc": None,
+                "best_pixel_iou": None,
+                "thresholded_pixel_iou": None,
+            }
+
+        breakdown.append(
+            DefectTypeMetrics(
+                defect_type=defect_type,
+                count=len(subset),
+                detected=detected,
+                missed=missed,
+                true_positive_rate=tpr,
+                auroc=auroc,
+                average_precision=ap,
+                pixel_auroc=pixel_stats["pixel_auroc"],
+                best_pixel_iou=pixel_stats["best_pixel_iou"],
+                thresholded_pixel_iou=pixel_stats["thresholded_pixel_iou"],
+                mean_score=float(np.mean(scores)),
+                min_score=float(np.min(scores)),
+                max_score=float(np.max(scores)),
+            )
+        )
+    return breakdown
+
+
 def evaluate_condition(
     inspector: PatchMahalanobisInspector,
     test_samples: Sequence[Sample],
@@ -125,6 +218,7 @@ def evaluate_condition(
     predictions: list[SamplePrediction] = []
     pixel_targets: list[np.ndarray] = []
     pixel_scores: list[np.ndarray] = []
+    pixel_by_sample_id: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     for sample in test_samples:
         with Image.open(sample.path) as img:
             res = inspector.score_image(img, perturbation=config)
@@ -143,6 +237,7 @@ def evaluate_condition(
         if gt_mask is not None:
             pixel_targets.append(gt_mask)
             pixel_scores.append(res.heatmap)
+            pixel_by_sample_id[sample.sample_id] = (gt_mask, res.heatmap)
 
     labels = [p.label for p in predictions]
     scores = [p.score for p in predictions]
@@ -171,6 +266,12 @@ def evaluate_condition(
             "thresholded_pixel_iou": None,
         }
 
+    per_defect = compute_defect_type_breakdown(
+        predictions,
+        pixel_by_sample_id=pixel_by_sample_id,
+        threshold=threshold,
+    )
+
     metrics = ConditionMetrics(
         condition=config.name,
         auroc=auroc,
@@ -189,6 +290,7 @@ def evaluate_condition(
         pixel_evaluated_count=len(pixel_targets),
         representative_false_positives=[asdict(p) for p in fps[:max_examples]],
         representative_missed_defects=[asdict(p) for p in fns[:max_examples]],
+        per_defect_type=per_defect,
     )
     return metrics, predictions
 
@@ -292,6 +394,10 @@ def run_evaluation(
     return report
 
 
+def _fmt_opt(value: float | None, width: int = 6) -> str:
+    return f"{value:{width}.3f}" if value is not None else f"{'N/A':>{width}s}"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Evaluate PyTorch MVTec AD inspection baseline.")
     parser.add_argument("--data-root", type=Path, default=Path("data/mvtec_ad"))
@@ -329,18 +435,38 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     print("-" * 114)
     for c in report["conditions"]:
-        pix_auc = f"{c['pixel_auroc']:.3f}" if c["pixel_auroc"] is not None else "N/A"
-        best_iou = f"{c['best_pixel_iou']:.3f}" if c["best_pixel_iou"] is not None else "N/A"
-        thr_iou = (
-            f"{c['thresholded_pixel_iou']:.3f}" if c["thresholded_pixel_iou"] is not None else "N/A"
-        )
+        pix_auc = _fmt_opt(c["pixel_auroc"], 6)
+        best_iou = _fmt_opt(c["best_pixel_iou"], 7)
+        thr_iou = _fmt_opt(c["thresholded_pixel_iou"], 7)
         frr_str = f"{c['false_reject_rate']:.3f} ({c['false_positives']}/{c['normal_count']})"
         tpr_str = f"{c['true_positive_rate']:.3f} (miss {c['missed_defects']}/{c['defect_count']})"
         print(
             f"{c['condition']:16s} | {c['auroc']:6.3f} | {c['average_precision']:6.3f} | "
-            f"{pix_auc:>6s} | {best_iou:>7s} | {thr_iou:>7s} | "
+            f"{pix_auc} | {best_iou} | {thr_iou} | "
             f"{frr_str:>12s} | {tpr_str:>18s}"
         )
+
+    if any(c.get("per_defect_type") for c in report["conditions"]):
+        print()
+        print("Per-Defect-Type Breakdown (vs. normal test images):")
+        print("-" * 114)
+        print(
+            f"{'Condition':16s} | {'Defect Type':14s} | {'Count':>5s} | {'AUROC':>6s} | "
+            f"{'AP':>6s} | {'PixAUC':>6s} | {'BestIoU':>7s} | {'ThrIoU':>7s} | {'TPR (Recall)':>18s}"
+        )
+        print("-" * 114)
+        for c in report["conditions"]:
+            for d in c.get("per_defect_type", []):
+                auroc_s = _fmt_opt(d["auroc"], 6)
+                ap_s = _fmt_opt(d["average_precision"], 6)
+                pix_auc = _fmt_opt(d["pixel_auroc"], 6)
+                best_iou = _fmt_opt(d["best_pixel_iou"], 7)
+                thr_iou = _fmt_opt(d["thresholded_pixel_iou"], 7)
+                tpr_str = f"{d['true_positive_rate']:.3f} (miss {d['missed']}/{d['count']})"
+                print(
+                    f"{c['condition']:16s} | {d['defect_type']:14s} | {d['count']:5d} | {auroc_s} | "
+                    f"{ap_s} | {pix_auc} | {best_iou} | {thr_iou} | {tpr_str:>18s}"
+                )
     return 0
 
 

@@ -10,7 +10,7 @@ This project:
 1. Fits a PyTorch patch-wise Mahalanobis baseline (`PatchMahalanobisInspector`) on normal `bottle` training images (`train_fit`).
 2. Calibrates the anomaly decision threshold on a held-out normal validation split (`val_good`, 95th percentile) **without touching the final test set**.
 3. Scores test images, renders spatial anomaly heatmaps, and surfaces representative false positives and missed defects.
-4. Compares image-level detection and pixel-level localization quality (Pixel AUROC, Best IoU, and Thresholded IoU against `ground_truth/*_mask.png`) across the original images and controlled blur and lighting perturbations.
+4. Compares image-level detection, pixel-level localization quality (Pixel AUROC, Best IoU, and Thresholded IoU against `ground_truth/*_mask.png`), and per-defect-type breakdowns across the original images and controlled blur and lighting perturbations.
 
 ## Quickstart
 
@@ -77,6 +77,21 @@ All numbers below are **measured** on `data/mvtec_ad/bottle` (`train_fit=167`, `
 - **Missed defects (`original`)**: `test/contamination/019.png` (`3.240`), `test/broken_small/005.png` (`3.699`), `test/contamination/003.png` (`3.703`).
 - **False positives (`blur_strong`)**: `test/good/019.png` (`4.762`).
 - **False positives (`lighting_bright` / `lighting_dark` / `lighting_uneven`)**: all 20/20 `test/good` images exceed `4.6057` (`FRR = 1.000`).
+
+### Per-Defect-Type Breakdown (`original` vs. `blur_strong`)
+
+Measured per defect type against `test/good` (`20` normal images) at fixed threshold `4.6057`:
+
+| Condition | Defect Type | Count | AUROC | AP | Pixel AUROC | Best IoU | Thr IoU | TPR (Recall) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `original` | `broken_large` | 20 | 1.000 | 1.000 | 0.959 | 0.440 | 0.208 | 1.000 (miss 0/20) |
+| `original` | `broken_small` | 22 | 0.991 | 0.992 | 0.968 | 0.385 | 0.372 | 0.864 (miss 3/22) |
+| `original` | `contamination` | 21 | 0.976 | 0.983 | 0.954 | 0.593 | 0.536 | 0.905 (miss 2/21) |
+| `blur_strong` | `broken_large` | 20 | 1.000 | 1.000 | 0.941 | 0.374 | 0.189 | 1.000 (miss 0/20) |
+| `blur_strong` | `broken_small` | 22 | 0.941 | 0.962 | 0.954 | 0.351 | 0.339 | 0.818 (miss 4/22) |
+| `blur_strong` | `contamination` | 21 | 0.945 | 0.959 | 0.935 | 0.550 | 0.520 | 0.762 (miss 5/21) |
+
+`broken_large` achieves `1.000` recall even under `blur_strong`, whereas `broken_small` and `contamination` account for all missed defects under both `original` (`5/63`) and `blur_strong` (`9/63`). Full per-defect-type metrics for all 6 conditions are saved in `outputs/metrics.json` and displayed in `app.py`.
 
 ### Lighting-Normalized Mode (`--normalize-lighting`)
 

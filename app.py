@@ -37,6 +37,39 @@ def load_assets():
     return inspector, test_samples, metrics
 
 
+def _fmt_metric(value: float | None) -> str:
+    return f"{value:.3f}" if value is not None else "N/A"
+
+
+def _build_defect_breakdown_rows(
+    conditions: list[dict[str, object]],
+    selected_condition: str | None = None,
+) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    for c in conditions:
+        if selected_condition is not None and c["condition"] != selected_condition:
+            continue
+        for d in c.get("per_defect_type", []):
+            rows.append(
+                {
+                    "Condition": c["condition"],
+                    "Defect Type": d["defect_type"],
+                    "Count": d["count"],
+                    "AUROC": _fmt_metric(d.get("auroc")),
+                    "AP": _fmt_metric(d.get("average_precision")),
+                    "Pixel AUROC": _fmt_metric(d.get("pixel_auroc")),
+                    "Best IoU": _fmt_metric(d.get("best_pixel_iou")),
+                    "Thr IoU": _fmt_metric(d.get("thresholded_pixel_iou")),
+                    "True-Positive Rate (TPR)": (
+                        f"{d['true_positive_rate']:.3f} (missed {d['missed']}/{d['count']})"
+                    ),
+                    "Mean Score": f"{d['mean_score']:.3f}",
+                    "Score Range": f"{d['min_score']:.3f} - {d['max_score']:.3f}",
+                }
+            )
+    return rows
+
+
 def main() -> None:
     st.title("MVTec AD Visual Defect Inspection Demo (`bottle`)")
     st.caption(
@@ -132,22 +165,36 @@ def main() -> None:
         st.subheader("Measured Evaluation Across Conditions")
         rows = []
         for c in metrics["conditions"]:
-            pix_auc = c.get("pixel_auroc")
-            best_iou = c.get("best_pixel_iou")
-            thr_iou = c.get("thresholded_pixel_iou")
             rows.append(
                 {
                     "Condition": c["condition"],
                     "AUROC": f"{c['auroc']:.3f}",
                     "AP": f"{c['average_precision']:.3f}",
-                    "Pixel AUROC": f"{pix_auc:.3f}" if pix_auc is not None else "N/A",
-                    "Best IoU": f"{best_iou:.3f}" if best_iou is not None else "N/A",
-                    "Thr IoU": f"{thr_iou:.3f}" if thr_iou is not None else "N/A",
+                    "Pixel AUROC": _fmt_metric(c.get("pixel_auroc")),
+                    "Best IoU": _fmt_metric(c.get("best_pixel_iou")),
+                    "Thr IoU": _fmt_metric(c.get("thresholded_pixel_iou")),
                     "False-Reject Rate (FRR)": f"{c['false_reject_rate']:.3f} ({c['false_positives']}/{c['normal_count']})",
                     "True-Positive Rate (TPR)": f"{c['true_positive_rate']:.3f} (missed {c['missed_defects']}/{c['defect_count']})",
                 }
             )
         st.dataframe(rows, width="stretch", hide_index=True)
+
+        st.subheader("Per-Defect-Type Breakdown")
+        scope = st.radio(
+            "Breakdown scope",
+            options=["Selected condition", "All conditions"],
+            horizontal=True,
+            label_visibility="collapsed",
+        )
+        selected = pert_name if scope == "Selected condition" else None
+        breakdown_rows = _build_defect_breakdown_rows(metrics["conditions"], selected_condition=selected)
+        if breakdown_rows:
+            st.dataframe(breakdown_rows, width="stretch", hide_index=True)
+        else:
+            st.info(
+                "No per-defect-type breakdown found in `metrics.json`. "
+                "Run `PYTHONPATH=src python3 -m inspect_demo.evaluate` to populate it."
+            )
 
         with st.expander("Representative False Positives & Missed Defects"):
             for c in metrics["conditions"]:

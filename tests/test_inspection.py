@@ -11,7 +11,12 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from inspect_demo.dataset import load_mvtec_category
-from inspect_demo.evaluate import compute_pixel_metrics, run_evaluation
+from inspect_demo.evaluate import (
+    SamplePrediction,
+    compute_defect_type_breakdown,
+    compute_pixel_metrics,
+    run_evaluation,
+)
 from inspect_demo.model import PatchMahalanobisInspector
 from inspect_demo.perturbations import DEFAULT_PERTURBATIONS, apply_perturbation
 from inspect_demo.visualize import render_heatmap_overlay
@@ -216,6 +221,111 @@ class InspectionTests(unittest.TestCase):
             self.assertIsNotNone(orig["thresholded_pixel_iou"])
             self.assertGreater(orig["pixel_auroc"], 0.85)
             self.assertGreater(orig["best_pixel_iou"], 0.1)
+
+    def test_compute_defect_type_breakdown_metrics_and_edge_cases(self) -> None:
+        predictions = [
+            SamplePrediction("test/good/000.png", "g0.png", "good", 0, 1.0, False),
+            SamplePrediction("test/good/001.png", "g1.png", "good", 0, 2.0, False),
+            SamplePrediction("test/broken_large/000.png", "bl0.png", "broken_large", 1, 8.0, True),
+            SamplePrediction("test/broken_small/000.png", "bs0.png", "broken_small", 1, 5.0, True),
+            SamplePrediction("test/broken_small/001.png", "bs1.png", "broken_small", 1, 3.0, False),
+            SamplePrediction("test/contamination/000.png", "c0.png", "contamination", 1, 2.5, False),
+        ]
+
+        # 4x4 masks where defect region is center 2x2
+        zero_mask = np.zeros((4, 4), dtype=bool)
+        defect_mask = np.zeros((4, 4), dtype=bool)
+        defect_mask[1:3, 1:3] = True
+
+        low_map = np.ones((4, 4), dtype=np.float32)
+        high_defect_map = np.ones((4, 4), dtype=np.float32)
+        high_defect_map[1:3, 1:3] = 7.0
+
+        pixel_by_id = {
+            "test/good/000.png": (zero_mask, low_map),
+            "test/good/001.png": (zero_mask, low_map),
+            "test/broken_large/000.png": (defect_mask, high_defect_map),
+            "test/broken_small/000.png": (defect_mask, high_defect_map),
+            "test/broken_small/001.png": (defect_mask, low_map),
+            # Omit contamination mask intentionally to verify None pixel metrics fallback
+        }
+
+        breakdown = compute_defect_type_breakdown(
+            predictions, pixel_by_sample_id=pixel_by_id, threshold=4.0
+        )
+        self.assertEqual(
+            [d.defect_type for d in breakdown],
+            ["broken_large", "broken_small", "contamination"],
+        )
+
+        bl, bs, cont = breakdown
+        self.assertEqual((bl.count, bl.detected, bl.missed), (1, 1, 0))
+        self.assertAlmostEqual(bl.true_positive_rate, 1.0)
+        self.assertAlmostEqual(bl.auroc, 1.0)
+        self.assertAlmostEqual(bl.average_precision, 1.0)
+        self.assertAlmostEqual(bl.pixel_auroc, 1.0)
+        self.assertAlmostEqual(bl.best_pixel_iou, 1.0)
+        self.assertAlmostEqual(bl.thresholded_pixel_iou, 1.0)
+
+        self.assertEqual((bs.count, bs.detected, bs.missed), (2, 1, 1))
+        self.assertAlmostEqual(bs.true_positive_rate, 0.5)
+        self.assertAlmostEqual(bs.auroc, 1.0)
+        self.assertAlmostEqual(bs.mean_score, 4.0)
+        self.assertAlmostEqual(bs.min_score, 3.0)
+        self.assertAlmostEqual(bs.max_score, 5.0)
+        self.assertIsNotNone(bs.pixel_auroc)
+        self.assertLess(bs.thresholded_pixel_iou, 1.0)
+
+        self.assertEqual((cont.count, cont.detected, cont.missed), (1, 0, 1))
+        self.assertAlmostEqual(cont.true_positive_rate, 0.0)
+        self.assertIsNone(cont.pixel_auroc)
+        self.assertIsNone(cont.best_pixel_iou)
+        self.assertIsNone(cont.thresholded_pixel_iou)
+
+        # Without normal samples, image AUROC/AP should gracefully be None
+        no_normal_breakdown = compute_defect_type_breakdown(
+            [p for p in predictions if p.label == 1],
+            pixel_by_sample_id=None,
+            threshold=4.0,
+        )
+        self.assertTrue(all(d.auroc is None and d.average_precision is None for d in no_normal_breakdown))
+
+    def test_run_evaluation_writes_per_defect_type_breakdown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_root = root / "mvtec"
+            cat = data_root / "bottle"
+            (cat / "train" / "good").mkdir(parents=True)
+            (cat / "test" / "good").mkdir(parents=True)
+
+            for i in range(6):
+                _make_synthetic_bottle(cat / "train" / "good" / f"{i:03d}.png", defect=False)
+            for i in range(2):
+                _make_synthetic_bottle(cat / "test" / "good" / f"{i:03d}.png", defect=False)
+
+            for defect_type in ("broken_large", "broken_small", "contamination"):
+                (cat / "test" / defect_type).mkdir(parents=True)
+                (cat / "ground_truth" / defect_type).mkdir(parents=True)
+                _make_synthetic_bottle(cat / "test" / defect_type / "000.png", defect=True)
+                mask = Image.new("L", (128, 128), 0)
+                ImageDraw.Draw(mask).rectangle((56, 56, 72, 72), fill=255)
+                mask.save(cat / "ground_truth" / defect_type / "000_mask.png")
+
+            out_dir = root / "outputs"
+            run_evaluation(data_root=data_root, category="bottle", output_dir=out_dir)
+
+            loaded = json.loads((out_dir / "metrics.json").read_text(encoding="utf-8"))
+            orig = next(c for c in loaded["conditions"] if c["condition"] == "original")
+            per_defect = orig["per_defect_type"]
+            self.assertEqual(
+                [d["defect_type"] for d in per_defect],
+                ["broken_large", "broken_small", "contamination"],
+            )
+            for d in per_defect:
+                self.assertEqual(d["count"], 1)
+                self.assertIsNotNone(d["auroc"])
+                self.assertIsNotNone(d["pixel_auroc"])
+                self.assertGreaterEqual(d["max_score"], d["min_score"])
 
 
 if __name__ == "__main__":
