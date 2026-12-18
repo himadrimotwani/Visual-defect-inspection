@@ -10,7 +10,7 @@ This project:
 1. Fits a PyTorch patch-wise Mahalanobis baseline (`PatchMahalanobisInspector`) on normal `bottle` training images (`train_fit`).
 2. Calibrates the anomaly decision threshold on a held-out normal validation split (`val_good`, 95th percentile) **without touching the final test set**.
 3. Scores test images, renders spatial anomaly heatmaps, and surfaces representative false positives and missed defects.
-4. Compares image-level detection quality and false-reject rate across the original images and controlled blur and lighting perturbations.
+4. Compares image-level detection and pixel-level localization quality (Pixel AUROC, Best IoU, and Thresholded IoU against `ground_truth/*_mask.png`) across the original images and controlled blur and lighting perturbations.
 
 ## Quickstart
 
@@ -64,14 +64,14 @@ Using the calibrated threshold `4.606` (95th percentile of `val_good`, zero test
 
 All numbers below are **measured** on `data/mvtec_ad/bottle` (`train_fit=167`, `val_good=42`, `test=83` [20 good, 63 defective]) at fixed threshold `4.6057`:
 
-| Condition | AUROC | AP | False-Reject Rate (FRR) | True-Positive Rate (TPR) |
-| --- | ---: | ---: | ---: | ---: |
-| `original` | 0.989 | 0.997 | 0.000 (0/20) | 0.921 (miss 5/63) |
-| `blur_mild` (radius=2.0) | 0.988 | 0.996 | 0.000 (0/20) | 0.873 (miss 8/63) |
-| `blur_strong` (radius=4.0) | 0.961 | 0.989 | 0.050 (1/20) | 0.857 (miss 9/63) |
-| `lighting_bright` (1.40x, contrast 0.90) | 0.937 | 0.982 | 1.000 (20/20) | 1.000 (miss 0/63) |
-| `lighting_dark` (0.60x, contrast 0.90) | 0.692 | 0.860 | 1.000 (20/20) | 1.000 (miss 0/63) |
-| `lighting_uneven` (ramp ±0.45) | 0.724 | 0.919 | 1.000 (20/20) | 1.000 (miss 0/63) |
+| Condition | AUROC | AP | Pixel AUROC | Best IoU | Thr IoU | False-Reject Rate (FRR) | True-Positive Rate (TPR) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `original` | 0.989 | 0.997 | 0.958 | 0.481 | 0.353 | 0.000 (0/20) | 0.921 (miss 5/63) |
+| `blur_mild` (radius=2.0) | 0.988 | 0.996 | 0.957 | 0.482 | 0.346 | 0.000 (0/20) | 0.873 (miss 8/63) |
+| `blur_strong` (radius=4.0) | 0.961 | 0.989 | 0.939 | 0.433 | 0.335 | 0.050 (1/20) | 0.857 (miss 9/63) |
+| `lighting_bright` (1.40x, contrast 0.90) | 0.937 | 0.982 | 0.830 | 0.384 | 0.091 | 1.000 (20/20) | 1.000 (miss 0/63) |
+| `lighting_dark` (0.60x, contrast 0.90) | 0.692 | 0.860 | 0.259 | 0.058 | 0.034 | 1.000 (20/20) | 1.000 (miss 0/63) |
+| `lighting_uneven` (ramp ±0.45) | 0.724 | 0.919 | 0.659 | 0.092 | 0.077 | 1.000 (20/20) | 1.000 (miss 0/63) |
 
 **Representative Failure Cases (from `outputs/metrics.json`):**
 - **Missed defects (`original`)**: `test/contamination/019.png` (`3.240`), `test/broken_small/005.png` (`3.699`), `test/contamination/003.png` (`3.703`).
@@ -82,14 +82,14 @@ All numbers below are **measured** on `data/mvtec_ad/bottle` (`train_fit=167`, `
 
 Measured on the same `bottle` splits (`threshold = 7.1256` from `val_good`) using local illumination division + per-image channel z-normalization (`PYTHONPATH=src python3 -m inspect_demo.evaluate --normalize-lighting`):
 
-| Condition | AUROC | AP | False-Reject Rate (FRR) | True-Positive Rate (TPR) |
-| --- | ---: | ---: | ---: | ---: |
-| `original` | 0.994 | 0.998 | 0.000 | 0.984 |
-| `blur_mild` | 0.991 | 0.998 | 0.000 | 0.968 |
-| `blur_strong` | 0.985 | 0.996 | 0.000 | 0.968 |
-| `lighting_bright` | 0.938 | 0.981 | 1.000 | 1.000 |
-| `lighting_dark` | 0.990 | 0.997 | 0.000 | 0.937 |
-| `lighting_uneven` | 0.997 | 0.999 | 0.150 | 1.000 |
+| Condition | AUROC | AP | Pixel AUROC | Best IoU | Thr IoU | False-Reject Rate (FRR) | True-Positive Rate (TPR) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `original` | 0.994 | 0.998 | 0.965 | 0.494 | 0.345 | 0.000 | 0.984 |
+| `blur_mild` | 0.991 | 0.998 | 0.966 | 0.494 | 0.341 | 0.000 | 0.968 |
+| `blur_strong` | 0.985 | 0.996 | 0.952 | 0.444 | 0.334 | 0.000 | 0.968 |
+| `lighting_bright` | 0.938 | 0.981 | 0.793 | 0.171 | 0.138 | 1.000 | 1.000 |
+| `lighting_dark` | 0.990 | 0.997 | 0.951 | 0.447 | 0.302 | 0.000 | 0.937 |
+| `lighting_uneven` | 0.997 | 0.999 | 0.933 | 0.374 | 0.339 | 0.150 | 1.000 |
 
 Note: `lighting_bright` (1.40x) still triggers false rejects because the bright white background (`~240`) clips at `255`, altering highlight ratios nonlinearly; `lighting_dark` (`FRR 1.000 -> 0.000`) and `lighting_uneven` (`FRR 1.000 -> 0.150`) improve dramatically.
 

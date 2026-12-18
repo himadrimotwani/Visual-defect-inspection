@@ -130,16 +130,23 @@ def main() -> None:
     if metrics:
         st.divider()
         st.subheader("Measured Evaluation Across Conditions")
-        rows = [
-            {
-                "Condition": c["condition"],
-                "AUROC": f"{c['auroc']:.3f}",
-                "AP": f"{c['average_precision']:.3f}",
-                "False-Reject Rate (FRR)": f"{c['false_reject_rate']:.3f} ({c['false_positives']}/{c['normal_count']})",
-                "True-Positive Rate (TPR)": f"{c['true_positive_rate']:.3f} (missed {c['missed_defects']}/{c['defect_count']})",
-            }
-            for c in metrics["conditions"]
-        ]
+        rows = []
+        for c in metrics["conditions"]:
+            pix_auc = c.get("pixel_auroc")
+            best_iou = c.get("best_pixel_iou")
+            thr_iou = c.get("thresholded_pixel_iou")
+            rows.append(
+                {
+                    "Condition": c["condition"],
+                    "AUROC": f"{c['auroc']:.3f}",
+                    "AP": f"{c['average_precision']:.3f}",
+                    "Pixel AUROC": f"{pix_auc:.3f}" if pix_auc is not None else "N/A",
+                    "Best IoU": f"{best_iou:.3f}" if best_iou is not None else "N/A",
+                    "Thr IoU": f"{thr_iou:.3f}" if thr_iou is not None else "N/A",
+                    "False-Reject Rate (FRR)": f"{c['false_reject_rate']:.3f} ({c['false_positives']}/{c['normal_count']})",
+                    "True-Positive Rate (TPR)": f"{c['true_positive_rate']:.3f} (missed {c['missed_defects']}/{c['defect_count']})",
+                }
+            )
         st.dataframe(rows, width="stretch", hide_index=True)
 
         with st.expander("Representative False Positives & Missed Defects"):

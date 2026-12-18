@@ -10,7 +10,7 @@ from typing import Sequence
 
 import numpy as np
 from PIL import Image
-from sklearn.metrics import average_precision_score, roc_auc_score
+from sklearn.metrics import auc, average_precision_score, roc_auc_score, roc_curve
 
 from inspect_demo.dataset import Sample, load_mvtec_category
 from inspect_demo.model import PatchMahalanobisInspector
@@ -44,8 +44,74 @@ class ConditionMetrics:
     normal_count: int
     missed_defects: int
     defect_count: int
+    pixel_auroc: float | None
+    best_pixel_iou: float | None
+    best_pixel_iou_threshold: float | None
+    thresholded_pixel_iou: float | None
+    pixel_evaluated_count: int
     representative_false_positives: list[dict[str, object]]
     representative_missed_defects: list[dict[str, object]]
+
+
+def _load_ground_truth_mask(sample: Sample, target_hw: tuple[int, int]) -> np.ndarray | None:
+    """Load binary ground-truth defect mask resized to ``(height, width)``."""
+    h, w = target_hw
+    if sample.label == 0 and sample.mask_path is None:
+        return np.zeros((h, w), dtype=bool)
+    if sample.mask_path is None:
+        return None
+    with Image.open(sample.mask_path) as mask_img:
+        resized = mask_img.convert("L").resize((w, h), Image.Resampling.NEAREST)
+        return np.asarray(resized, dtype=np.uint8) > 0
+
+
+def compute_pixel_metrics(
+    pixel_targets: np.ndarray,
+    pixel_scores: np.ndarray,
+    threshold: float,
+) -> dict[str, float | None]:
+    """Compute Pixel AUROC, thresholded IoU, and best IoU across all pixels."""
+    y_true = np.asarray(pixel_targets, dtype=bool).ravel()
+    y_score = np.asarray(pixel_scores, dtype=np.float32).ravel()
+    if y_true.size != y_score.size:
+        raise ValueError(
+            f"Pixel target and score sizes differ: {y_true.size} vs {y_score.size}"
+        )
+
+    total_pos = int(y_true.sum())
+    total_neg = int(y_true.size - total_pos)
+    if y_true.size == 0 or total_pos == 0 or total_neg == 0:
+        return {
+            "pixel_auroc": None,
+            "best_pixel_iou": None,
+            "best_pixel_iou_threshold": None,
+            "thresholded_pixel_iou": None,
+        }
+
+    pred_thr = y_score >= threshold
+    tp_thr = int(np.logical_and(pred_thr, y_true).sum())
+    union_thr = int(np.logical_or(pred_thr, y_true).sum())
+    thresholded_iou = float(tp_thr / union_thr) if union_thr > 0 else 0.0
+
+    fpr, tpr, thresholds = roc_curve(y_true, y_score)
+    pixel_auroc = float(auc(fpr, tpr))
+
+    tp = tpr * total_pos
+    fp = fpr * total_neg
+    fn = total_pos - tp
+    denom = tp + fp + fn
+    ious = np.divide(tp, denom, out=np.zeros_like(tp, dtype=np.float64), where=denom > 0)
+    best_idx = int(np.argmax(ious))
+    best_iou = float(ious[best_idx])
+    best_thr_raw = float(thresholds[best_idx])
+    best_iou_threshold = best_thr_raw if np.isfinite(best_thr_raw) else float(y_score.max())
+
+    return {
+        "pixel_auroc": pixel_auroc,
+        "best_pixel_iou": best_iou,
+        "best_pixel_iou_threshold": best_iou_threshold,
+        "thresholded_pixel_iou": thresholded_iou,
+    }
 
 
 def evaluate_condition(
@@ -57,6 +123,8 @@ def evaluate_condition(
 ) -> tuple[ConditionMetrics, list[SamplePrediction]]:
     """Score all test samples under one perturbation and compute metrics."""
     predictions: list[SamplePrediction] = []
+    pixel_targets: list[np.ndarray] = []
+    pixel_scores: list[np.ndarray] = []
     for sample in test_samples:
         with Image.open(sample.path) as img:
             res = inspector.score_image(img, perturbation=config)
@@ -71,6 +139,10 @@ def evaluate_condition(
                 predicted_anomaly=pred_anom,
             )
         )
+        gt_mask = _load_ground_truth_mask(sample, res.heatmap.shape)
+        if gt_mask is not None:
+            pixel_targets.append(gt_mask)
+            pixel_scores.append(res.heatmap)
 
     labels = [p.label for p in predictions]
     scores = [p.score for p in predictions]
@@ -85,6 +157,20 @@ def evaluate_condition(
     frr = len(fps) / len(normals) if normals else 0.0
     tpr = (len(defects) - len(fns)) / len(defects) if defects else 0.0
 
+    if pixel_targets:
+        pixel_stats = compute_pixel_metrics(
+            np.stack(pixel_targets, axis=0),
+            np.stack(pixel_scores, axis=0),
+            threshold=threshold,
+        )
+    else:
+        pixel_stats = {
+            "pixel_auroc": None,
+            "best_pixel_iou": None,
+            "best_pixel_iou_threshold": None,
+            "thresholded_pixel_iou": None,
+        }
+
     metrics = ConditionMetrics(
         condition=config.name,
         auroc=auroc,
@@ -96,6 +182,11 @@ def evaluate_condition(
         normal_count=len(normals),
         missed_defects=len(fns),
         defect_count=len(defects),
+        pixel_auroc=pixel_stats["pixel_auroc"],
+        best_pixel_iou=pixel_stats["best_pixel_iou"],
+        best_pixel_iou_threshold=pixel_stats["best_pixel_iou_threshold"],
+        thresholded_pixel_iou=pixel_stats["thresholded_pixel_iou"],
+        pixel_evaluated_count=len(pixel_targets),
         representative_false_positives=[asdict(p) for p in fps[:max_examples]],
         representative_missed_defects=[asdict(p) for p in fns[:max_examples]],
     )
@@ -231,14 +322,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"test={report['splits']['test_total']} | "
         f"threshold={report['calibration']['threshold']:.4f}"
     )
-    print("-" * 86)
-    print(f"{'Condition':16s} | {'AUROC':>6s} | {'AP':>6s} | {'FRR':>12s} | {'TPR (Recall)':>18s}")
-    print("-" * 86)
+    print("-" * 114)
+    print(
+        f"{'Condition':16s} | {'AUROC':>6s} | {'AP':>6s} | {'PixAUC':>6s} | "
+        f"{'BestIoU':>7s} | {'ThrIoU':>7s} | {'FRR':>12s} | {'TPR (Recall)':>18s}"
+    )
+    print("-" * 114)
     for c in report["conditions"]:
+        pix_auc = f"{c['pixel_auroc']:.3f}" if c["pixel_auroc"] is not None else "N/A"
+        best_iou = f"{c['best_pixel_iou']:.3f}" if c["best_pixel_iou"] is not None else "N/A"
+        thr_iou = (
+            f"{c['thresholded_pixel_iou']:.3f}" if c["thresholded_pixel_iou"] is not None else "N/A"
+        )
         frr_str = f"{c['false_reject_rate']:.3f} ({c['false_positives']}/{c['normal_count']})"
         tpr_str = f"{c['true_positive_rate']:.3f} (miss {c['missed_defects']}/{c['defect_count']})"
         print(
             f"{c['condition']:16s} | {c['auroc']:6.3f} | {c['average_precision']:6.3f} | "
+            f"{pix_auc:>6s} | {best_iou:>7s} | {thr_iou:>7s} | "
             f"{frr_str:>12s} | {tpr_str:>18s}"
         )
     return 0

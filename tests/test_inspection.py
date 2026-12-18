@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -10,6 +11,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from inspect_demo.dataset import load_mvtec_category
+from inspect_demo.evaluate import compute_pixel_metrics, run_evaluation
 from inspect_demo.model import PatchMahalanobisInspector
 from inspect_demo.perturbations import DEFAULT_PERTURBATIONS, apply_perturbation
 from inspect_demo.visualize import render_heatmap_overlay
@@ -137,6 +139,83 @@ class InspectionTests(unittest.TestCase):
             norm_insp.save(ckpt)
             reloaded = PatchMahalanobisInspector.load(ckpt)
             self.assertTrue(reloaded.normalize_lighting)
+
+    def test_compute_pixel_metrics_exact_and_edge_cases(self) -> None:
+        targets = np.array(
+            [
+                [0, 0, 0, 0],
+                [0, 1, 1, 0],
+                [0, 1, 1, 0],
+                [0, 0, 0, 0],
+            ],
+            dtype=bool,
+        )
+        scores = np.array(
+            [
+                [0.5, 1.0, 1.0, 0.5],
+                [1.0, 5.0, 6.0, 2.0],
+                [1.0, 5.5, 6.5, 1.0],
+                [0.5, 1.5, 1.0, 0.5],
+            ],
+            dtype=np.float32,
+        )
+
+        # Threshold 3.0 cleanly separates all 4 positive pixels from negatives.
+        res_clean = compute_pixel_metrics(targets, scores, threshold=3.0)
+        self.assertAlmostEqual(res_clean["pixel_auroc"], 1.0, places=6)
+        self.assertAlmostEqual(res_clean["best_pixel_iou"], 1.0, places=6)
+        self.assertAlmostEqual(res_clean["thresholded_pixel_iou"], 1.0, places=6)
+        self.assertGreater(res_clean["best_pixel_iou_threshold"], 2.0)
+
+        # Suboptimal threshold 1.8 includes one FP pixel (2.0) -> IoU = 4 / 5 = 0.8.
+        res_sub = compute_pixel_metrics(targets, scores, threshold=1.8)
+        self.assertAlmostEqual(res_sub["thresholded_pixel_iou"], 0.8, places=6)
+        self.assertGreaterEqual(res_sub["best_pixel_iou"], res_sub["thresholded_pixel_iou"])
+
+        # All-zero ground-truth masks should return None rather than crashing.
+        res_empty = compute_pixel_metrics(np.zeros((4, 4), dtype=bool), scores, threshold=2.0)
+        self.assertIsNone(res_empty["pixel_auroc"])
+        self.assertIsNone(res_empty["best_pixel_iou"])
+        self.assertIsNone(res_empty["best_pixel_iou_threshold"])
+        self.assertIsNone(res_empty["thresholded_pixel_iou"])
+
+    def test_run_evaluation_writes_pixel_localization_metrics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_root = root / "mvtec"
+            cat = data_root / "bottle"
+            (cat / "train" / "good").mkdir(parents=True)
+            (cat / "test" / "good").mkdir(parents=True)
+            (cat / "test" / "broken_small").mkdir(parents=True)
+            (cat / "ground_truth" / "broken_small").mkdir(parents=True)
+
+            for i in range(6):
+                _make_synthetic_bottle(cat / "train" / "good" / f"{i:03d}.png", defect=False)
+            for i in range(2):
+                _make_synthetic_bottle(cat / "test" / "good" / f"{i:03d}.png", defect=False)
+                _make_synthetic_bottle(
+                    cat / "test" / "broken_small" / f"{i:03d}.png", defect=True
+                )
+                mask = Image.new("L", (128, 128), 0)
+                ImageDraw.Draw(mask).rectangle((56, 56, 72, 72), fill=255)
+                mask.save(cat / "ground_truth" / "broken_small" / f"{i:03d}_mask.png")
+
+            out_dir = root / "outputs"
+            report = run_evaluation(data_root=data_root, category="bottle", output_dir=out_dir)
+
+            metrics_file = out_dir / "metrics.json"
+            self.assertTrue(metrics_file.exists())
+            loaded = json.loads(metrics_file.read_text(encoding="utf-8"))
+            self.assertEqual(len(loaded["conditions"]), len(report["conditions"]))
+
+            orig = next(c for c in loaded["conditions"] if c["condition"] == "original")
+            self.assertEqual(orig["pixel_evaluated_count"], 4)
+            self.assertIsNotNone(orig["pixel_auroc"])
+            self.assertIsNotNone(orig["best_pixel_iou"])
+            self.assertIsNotNone(orig["best_pixel_iou_threshold"])
+            self.assertIsNotNone(orig["thresholded_pixel_iou"])
+            self.assertGreater(orig["pixel_auroc"], 0.85)
+            self.assertGreater(orig["best_pixel_iou"], 0.1)
 
 
 if __name__ == "__main__":
