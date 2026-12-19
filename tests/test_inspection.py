@@ -3,13 +3,21 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageEnhance
+from streamlit.testing.v1 import AppTest
 
+from inspect_demo.compare import (
+    build_condition_comparison_rows,
+    compare_inspectors_on_image,
+    load_or_fit_inspector_pair,
+)
 from inspect_demo.dataset import load_mvtec_category
 from inspect_demo.evaluate import (
     SamplePrediction,
@@ -22,13 +30,17 @@ from inspect_demo.perturbations import DEFAULT_PERTURBATIONS, apply_perturbation
 from inspect_demo.visualize import render_heatmap_overlay
 
 
-def _make_synthetic_bottle(path: Path, defect: bool = False) -> None:
+def _make_synthetic_bottle(
+    path: Path, defect: bool = False, contrast: float = 1.0
+) -> None:
     """Create a deterministic synthetic centered object image for unit testing."""
     img = Image.new("RGB", (128, 128), color=(240, 240, 240))
     draw = ImageDraw.Draw(img)
     draw.ellipse((32, 32, 96, 96), fill=(40, 40, 45))
     if defect:
         draw.rectangle((56, 56, 72, 72), fill=(245, 30, 30))
+    if contrast != 1.0:
+        img = ImageEnhance.Contrast(img).enhance(contrast)
     img.save(path)
 
 
@@ -326,6 +338,223 @@ class InspectionTests(unittest.TestCase):
                 self.assertIsNotNone(d["auroc"])
                 self.assertIsNotNone(d["pixel_auroc"])
                 self.assertGreaterEqual(d["max_score"], d["min_score"])
+
+    def test_load_or_fit_inspector_pair_loads_existing_and_fits_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            train_paths = []
+            for i in range(6):
+                p = root / f"train_{i}.png"
+                _make_synthetic_bottle(p, defect=False)
+                train_paths.append(p)
+            val_paths = train_paths[:3]
+
+            base = PatchMahalanobisInspector(
+                image_size=128, grid_size=16, normalize_lighting=False
+            ).fit(train_paths)
+            base.calibrate_threshold(val_paths, quantile=0.95)
+            base_ckpt = root / "baseline.pt"
+            base.save(base_ckpt)
+
+            loaded_base, fitted_norm = load_or_fit_inspector_pair(
+                train_paths=train_paths,
+                val_paths=val_paths,
+                checkpoint_paths=(base_ckpt, root / "missing_norm.pt"),
+                image_size=128,
+                grid_size=16,
+            )
+            self.assertFalse(loaded_base.normalize_lighting)
+            self.assertTrue(fitted_norm.normalize_lighting)
+            self.assertAlmostEqual(loaded_base.threshold, base.threshold, places=6)
+            self.assertIsNotNone(fitted_norm.threshold)
+
+            norm_ckpt = root / "normalized.pt"
+            fitted_norm.save(norm_ckpt)
+            reloaded_base, reloaded_norm = load_or_fit_inspector_pair(
+                train_paths=train_paths,
+                val_paths=val_paths,
+                checkpoint_paths=(base_ckpt, norm_ckpt),
+                image_size=128,
+                grid_size=16,
+            )
+            self.assertAlmostEqual(reloaded_base.threshold, base.threshold, places=6)
+            self.assertAlmostEqual(reloaded_norm.threshold, fitted_norm.threshold, places=6)
+
+    def test_compare_inspectors_on_image_detects_verdict_change(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            train_paths = []
+            for i, contrast in enumerate((0.85, 0.90, 0.95, 1.05, 1.10, 1.15)):
+                p = root / f"train_{i}.png"
+                _make_synthetic_bottle(p, defect=False, contrast=contrast)
+                train_paths.append(p)
+            val_paths = []
+            for i, contrast in enumerate((0.88, 1.00, 1.12)):
+                p = root / f"val_{i}.png"
+                _make_synthetic_bottle(p, defect=False, contrast=contrast)
+                val_paths.append(p)
+            normal_path = root / "normal_test.png"
+            _make_synthetic_bottle(normal_path, defect=False)
+            defect_path = root / "defect.png"
+            _make_synthetic_bottle(defect_path, defect=True)
+
+            base, norm = load_or_fit_inspector_pair(
+                train_paths=train_paths,
+                val_paths=val_paths,
+                image_size=128,
+                grid_size=16,
+            )
+            with Image.open(normal_path) as normal_img:
+                dark_cmp = compare_inspectors_on_image(
+                    base, norm, normal_img, DEFAULT_PERTURBATIONS["lighting_dark"]
+                )
+            self.assertTrue(dark_cmp.baseline.is_anomaly)
+            self.assertFalse(dark_cmp.normalized.is_anomaly)
+            self.assertTrue(dark_cmp.verdict_changed)
+            self.assertEqual(dark_cmp.comparison_summary, "Outcome changed: REJECT -> PASS")
+            self.assertEqual(dark_cmp.baseline.heatmap.shape, (128, 128))
+            self.assertEqual(dark_cmp.normalized.overlay.size, (128, 128))
+            self.assertGreater(dark_cmp.baseline.threshold_ratio, 1.0)
+            self.assertLess(dark_cmp.normalized.threshold_ratio, 1.0)
+
+            with Image.open(defect_path) as defect_img:
+                defect_cmp = compare_inspectors_on_image(
+                    base, norm, defect_img, DEFAULT_PERTURBATIONS["original"]
+                )
+            self.assertTrue(defect_cmp.baseline.is_anomaly)
+            self.assertTrue(defect_cmp.normalized.is_anomaly)
+            self.assertFalse(defect_cmp.verdict_changed)
+            self.assertEqual(defect_cmp.comparison_summary, "Both modes: REJECT")
+
+    def test_build_condition_comparison_rows_aligns_conditions(self) -> None:
+        base_metrics = {
+            "normalize_lighting": False,
+            "conditions": [
+                {
+                    "condition": "original",
+                    "auroc": 0.989,
+                    "pixel_auroc": 0.958,
+                    "false_reject_rate": 0.0,
+                    "true_positive_rate": 0.921,
+                },
+                {
+                    "condition": "lighting_dark",
+                    "auroc": 0.692,
+                    "pixel_auroc": None,
+                    "false_reject_rate": 1.0,
+                    "true_positive_rate": 1.0,
+                },
+            ],
+        }
+        norm_metrics = {
+            "normalize_lighting": True,
+            "conditions": [
+                {
+                    "condition": "original",
+                    "auroc": 0.994,
+                    "pixel_auroc": 0.965,
+                    "false_reject_rate": 0.0,
+                    "true_positive_rate": 0.984,
+                },
+                {
+                    "condition": "lighting_dark",
+                    "auroc": 0.990,
+                    "pixel_auroc": 0.951,
+                    "false_reject_rate": 0.0,
+                    "true_positive_rate": 0.937,
+                },
+            ],
+        }
+        rows = build_condition_comparison_rows(base_metrics, norm_metrics)
+        self.assertEqual([r["Condition"] for r in rows], ["original", "lighting_dark"])
+        self.assertEqual(rows[0]["TPR Delta"], "+0.063")
+        self.assertEqual(rows[1]["Base PixAUC"], "N/A")
+        self.assertEqual(rows[1]["FRR Delta"], "-1.000")
+
+    def test_streamlit_app_comparison_and_mode_toggles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_root = root / "mvtec"
+            cat = data_root / "bottle"
+            (cat / "train" / "good").mkdir(parents=True)
+            (cat / "test" / "good").mkdir(parents=True)
+            (cat / "test" / "broken_small").mkdir(parents=True)
+            (cat / "ground_truth" / "broken_small").mkdir(parents=True)
+
+            train_paths = []
+            for i in range(6):
+                p = cat / "train" / "good" / f"{i:03d}.png"
+                _make_synthetic_bottle(p, defect=False, contrast=0.9 + i * 0.04)
+                train_paths.append(p)
+            _make_synthetic_bottle(cat / "test" / "good" / "000.png", defect=False)
+            _make_synthetic_bottle(cat / "test" / "broken_small" / "000.png", defect=True)
+            mask = Image.new("L", (128, 128), 0)
+            ImageDraw.Draw(mask).rectangle((56, 56, 72, 72), fill=255)
+            mask.save(cat / "ground_truth" / "broken_small" / "000_mask.png")
+
+            out_dir = root / "outputs"
+            base, norm = load_or_fit_inspector_pair(
+                train_paths=train_paths,
+                val_paths=train_paths[:2],
+                image_size=128,
+                grid_size=16,
+            )
+            base_ckpt = out_dir / "baseline.pt"
+            norm_ckpt = out_dir / "normalized.pt"
+            base.save(base_ckpt)
+            norm.save(norm_ckpt)
+
+            base_metrics = {
+                "normalize_lighting": False,
+                "conditions": [
+                    {
+                        "condition": "original",
+                        "auroc": 1.0,
+                        "average_precision": 1.0,
+                        "pixel_auroc": 0.99,
+                        "best_pixel_iou": 0.8,
+                        "thresholded_pixel_iou": 0.7,
+                        "false_reject_rate": 0.0,
+                        "false_positives": 0,
+                        "normal_count": 1,
+                        "true_positive_rate": 1.0,
+                        "missed_defects": 0,
+                        "defect_count": 1,
+                        "representative_false_positives": [],
+                        "representative_missed_defects": [],
+                        "per_defect_type": [],
+                    }
+                ],
+            }
+            norm_metrics = {**base_metrics, "normalize_lighting": True}
+            (out_dir / "metrics.json").write_text(json.dumps(base_metrics), encoding="utf-8")
+            (out_dir / "metrics_normalized.json").write_text(
+                json.dumps(norm_metrics), encoding="utf-8"
+            )
+
+            app_path = Path(__file__).resolve().parents[1] / "app.py"
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "INSPECT_DATA_ROOT": str(data_root),
+                    "INSPECT_OUTPUT_DIR": str(out_dir),
+                },
+            ):
+                at = AppTest.from_file(str(app_path), default_timeout=20)
+                at.run()
+                self.assertFalse(at.exception, f"Unexpected app exception: {at.exception}")
+                self.assertEqual(at.radio(key="inspection_mode").value, "Side-by-Side Comparison")
+
+                # Click Preset 5 (Dark Lighting recovery) and verify no errors
+                at.button[4].click().run()
+                self.assertFalse(at.exception)
+                self.assertEqual(at.selectbox[1].value, "lighting_dark")
+
+                # Switch between Baseline and Lighting-Normalized single modes
+                at.radio(key="inspection_mode").set_value("Baseline").run()
+                self.assertFalse(at.exception)
+                at.radio(key="inspection_mode").set_value("Lighting-Normalized").run()
+                self.assertFalse(at.exception)
 
 
 if __name__ == "__main__":

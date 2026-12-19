@@ -38,11 +38,18 @@ PYTHONPATH=src python3 -m inspect_demo.evaluate
 streamlit run app.py
 ```
 
-The demo includes one-click presets to inspect:
+The demo supports switching between **Side-by-Side Comparison**, **Baseline**, and **Lighting-Normalized** modes (auto-fitting a missing mode in memory from `train_fit` / `val_good` if only one checkpoint is saved on disk), and includes one-click presets to inspect:
 - **Normal Image (Pass)** — `test/good/000.png` under `original`
 - **Real Defect (Detected)** — `test/broken_large/000.png` under `original`
 - **Lighting Change (False Positive)** — `test/good/000.png` under `lighting_bright`
 - **Missed Defect (Original)** — `test/contamination/019.png` under `original`
+- **Dark Lighting (Norm Recovery)** — `test/good/000.png` under `lighting_dark` (Baseline rejects vs. Lighting-Normalized passes)
+
+To also show the side-by-side aggregate metrics comparison table inside the app, run the normalized evaluation into `outputs/normalized`:
+
+```bash
+PYTHONPATH=src python3 -m inspect_demo.evaluate --normalize-lighting --output-dir outputs/normalized
+```
 
 ### 5. Run Tests (Synthetic Unit/Integration Suite)
 
