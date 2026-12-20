@@ -51,7 +51,19 @@ To also show the side-by-side aggregate metrics comparison table inside the app,
 PYTHONPATH=src python3 -m inspect_demo.evaluate --normalize-lighting --output-dir outputs/normalized
 ```
 
-### 5. Run Tests (Synthetic Unit/Integration Suite)
+### 5. Run Standalone Single-Image or Batch Prediction (`predict`)
+
+Inspect a single image or an entire folder using a saved checkpoint (`outputs/baseline.pt` by default), with optional JSON/CSV exports and heatmap overlay saving:
+
+```bash
+# Single image
+PYTHONPATH=src python3 -m inspect_demo.predict data/mvtec_ad/bottle/test/broken_large/000.png --heatmap-dir outputs/heatmaps
+
+# Recursive folder batch with JSON & CSV export
+PYTHONPATH=src python3 -m inspect_demo.predict data/mvtec_ad/bottle/test --recursive --model outputs/baseline.pt --heatmap-dir outputs/heatmaps --json-out outputs/predictions.json --csv-out outputs/predictions.csv
+```
+
+### 6. Run Tests (Synthetic Unit/Integration Suite)
 
 Unit and integration tests use deterministic synthetic images (separate from the measured MVTec AD results below):
 

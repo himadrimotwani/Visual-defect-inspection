@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import os
 from pathlib import Path
@@ -27,6 +29,7 @@ from inspect_demo.evaluate import (
 )
 from inspect_demo.model import PatchMahalanobisInspector
 from inspect_demo.perturbations import DEFAULT_PERTURBATIONS, apply_perturbation
+from inspect_demo.predict import collect_input_images, main as predict_main, run_prediction
 from inspect_demo.visualize import render_heatmap_overlay
 
 
@@ -555,6 +558,147 @@ class InspectionTests(unittest.TestCase):
                 self.assertFalse(at.exception)
                 at.radio(key="inspection_mode").set_value("Lighting-Normalized").run()
                 self.assertFalse(at.exception)
+
+    def test_collect_input_images_filters_and_deduplicates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            top_img = root / "top.png"
+            sub_dir = root / "sub"
+            sub_dir.mkdir()
+            sub_img = sub_dir / "nested.jpg"
+            ignored = root / "notes.txt"
+
+            _make_synthetic_bottle(top_img, defect=False)
+            _make_synthetic_bottle(sub_img, defect=True)
+            ignored.write_text("ignore me", encoding="utf-8")
+
+            non_recursive = collect_input_images([root], recursive=False)
+            self.assertEqual([item.path for item in non_recursive], [top_img])
+
+            recursive = collect_input_images([root, top_img], recursive=True)
+            self.assertEqual([item.path for item in recursive], [sub_img, top_img])
+
+            with self.assertRaises(FileNotFoundError):
+                collect_input_images([root / "missing.png"])
+            with self.assertRaises(ValueError):
+                collect_input_images([ignored])
+
+    def test_predict_cli_single_and_batch_exports_json_csv_and_heatmaps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            train_paths = []
+            for i in range(6):
+                p = root / "train" / f"{i:03d}.png"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                _make_synthetic_bottle(p, defect=False, contrast=0.95 + i * 0.02)
+                train_paths.append(p)
+
+            inspector = PatchMahalanobisInspector(image_size=128, grid_size=16).fit(train_paths)
+            inspector.calibrate_threshold(train_paths[:3], quantile=0.95)
+            ckpt = root / "baseline.pt"
+            inspector.save(ckpt)
+
+            batch_dir = root / "batch"
+            (batch_dir / "good").mkdir(parents=True)
+            (batch_dir / "defect").mkdir(parents=True)
+            normal_img = batch_dir / "good" / "000.png"
+            defect_img = batch_dir / "defect" / "000.png"
+            _make_synthetic_bottle(normal_img, defect=False)
+            _make_synthetic_bottle(defect_img, defect=True)
+
+            # Single-image invocation via CLI main
+            single_json = root / "single.json"
+            stdout_buf = io.StringIO()
+            with mock.patch("sys.stdout", stdout_buf):
+                rc = predict_main(
+                    [
+                        str(defect_img),
+                        "--model",
+                        str(ckpt),
+                        "--json-out",
+                        str(single_json),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            single_report = json.loads(single_json.read_text(encoding="utf-8"))
+            self.assertEqual(single_report["summary"]["total"], 1)
+            self.assertEqual(single_report["summary"]["reject_count"], 1)
+            self.assertEqual(single_report["predictions"][0]["verdict"], "REJECT")
+
+            # Recursive folder batch invocation with JSON, CSV, and nested heatmaps
+            heatmap_dir = root / "heatmaps"
+            batch_json = root / "batch.json"
+            batch_csv = root / "batch.csv"
+            rc = predict_main(
+                [
+                    str(batch_dir),
+                    "--recursive",
+                    "--model",
+                    str(ckpt),
+                    "--heatmap-dir",
+                    str(heatmap_dir),
+                    "--json-out",
+                    str(batch_json),
+                    "--csv-out",
+                    str(batch_csv),
+                    "--quiet",
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+            batch_report = json.loads(batch_json.read_text(encoding="utf-8"))
+            self.assertEqual(batch_report["summary"]["total"], 2)
+            self.assertEqual(batch_report["summary"]["pass_count"], 1)
+            self.assertEqual(batch_report["summary"]["reject_count"], 1)
+
+            by_rel = {p["relative_path"]: p for p in batch_report["predictions"]}
+            self.assertEqual(by_rel["good/000.png"]["verdict"], "PASS")
+            self.assertEqual(by_rel["defect/000.png"]["verdict"], "REJECT")
+            for rel_key in ("good/000.png", "defect/000.png"):
+                hpath = Path(by_rel[rel_key]["heatmap_path"])
+                self.assertTrue(hpath.exists())
+                with Image.open(hpath) as overlay:
+                    self.assertEqual(overlay.size, (128, 128))
+
+            with batch_csv.open("r", encoding="utf-8") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(
+                {r["relative_path"]: r["verdict"] for r in rows},
+                {"good/000.png": "PASS", "defect/000.png": "REJECT"},
+            )
+
+    def test_predict_supports_threshold_override_unthresholded_and_missing_checkpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            train_paths = []
+            for i in range(4):
+                p = root / f"train_{i}.png"
+                _make_synthetic_bottle(p, defect=False)
+                train_paths.append(p)
+            test_img = root / "test.png"
+            _make_synthetic_bottle(test_img, defect=True)
+
+            unthresholded = PatchMahalanobisInspector(image_size=128, grid_size=16).fit(train_paths)
+            ckpt = root / "unthresholded.pt"
+            unthresholded.save(ckpt)
+
+            report_none = run_prediction([test_img], model_path=ckpt)
+            self.assertIsNone(report_none["threshold"])
+            self.assertEqual(report_none["summary"]["unthresholded_count"], 1)
+            self.assertEqual(report_none["predictions"][0]["verdict"], "UNTHRESHOLDED")
+
+            report_high = run_prediction(
+                [test_img],
+                model_path=ckpt,
+                threshold=1e6,
+                perturbation_name="lighting_dark",
+            )
+            self.assertEqual(report_high["perturbation"], "lighting_dark")
+            self.assertEqual(report_high["predictions"][0]["verdict"], "PASS")
+
+            with self.assertRaises(FileNotFoundError):
+                run_prediction([test_img], model_path=root / "does_not_exist.pt")
 
 
 if __name__ == "__main__":
