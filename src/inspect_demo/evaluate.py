@@ -13,8 +13,13 @@ from PIL import Image
 from sklearn.metrics import auc, average_precision_score, roc_auc_score, roc_curve
 
 from inspect_demo.dataset import Sample, load_mvtec_category
-from inspect_demo.model import PatchMahalanobisInspector
-from inspect_demo.perturbations import DEFAULT_PERTURBATIONS, PerturbationConfig, apply_perturbation
+from inspect_demo.model import PatchInspector, PatchKNNInspector, PatchMahalanobisInspector
+from inspect_demo.perturbations import (
+    DEFAULT_PERTURBATIONS,
+    UNALIGNED_PERTURBATIONS,
+    PerturbationConfig,
+    apply_perturbation,
+)
 from inspect_demo.visualize import render_heatmap_overlay
 
 
@@ -73,7 +78,11 @@ class ConditionMetrics:
     per_defect_type: list[DefectTypeMetrics]
 
 
-def _load_ground_truth_mask(sample: Sample, target_hw: tuple[int, int]) -> np.ndarray | None:
+def _load_ground_truth_mask(
+    sample: Sample,
+    target_hw: tuple[int, int],
+    perturbation: PerturbationConfig | None = None,
+) -> np.ndarray | None:
     """Load binary ground-truth defect mask resized to ``(height, width)``."""
     h, w = target_hw
     if sample.label == 0 and sample.mask_path is None:
@@ -81,7 +90,18 @@ def _load_ground_truth_mask(sample: Sample, target_hw: tuple[int, int]) -> np.nd
     if sample.mask_path is None:
         return None
     with Image.open(sample.mask_path) as mask_img:
-        resized = mask_img.convert("L").resize((w, h), Image.Resampling.NEAREST)
+        mask_l = mask_img.convert("L")
+        if perturbation is not None and perturbation.kind == "rotate":
+            angle = float(perturbation.param) % 360.0
+            if np.isclose(angle, 90.0):
+                mask_l = mask_l.transpose(Image.Transpose.ROTATE_90)
+            elif np.isclose(angle, 180.0):
+                mask_l = mask_l.transpose(Image.Transpose.ROTATE_180)
+            elif np.isclose(angle, 270.0):
+                mask_l = mask_l.transpose(Image.Transpose.ROTATE_270)
+            else:
+                mask_l = mask_l.rotate(angle, resample=Image.Resampling.NEAREST, fillcolor=0)
+        resized = mask_l.resize((w, h), Image.Resampling.NEAREST)
         return np.asarray(resized, dtype=np.uint8) > 0
 
 
@@ -208,7 +228,7 @@ def compute_defect_type_breakdown(
 
 
 def evaluate_condition(
-    inspector: PatchMahalanobisInspector,
+    inspector: PatchInspector,
     test_samples: Sequence[Sample],
     config: PerturbationConfig,
     threshold: float,
@@ -233,7 +253,7 @@ def evaluate_condition(
                 predicted_anomaly=pred_anom,
             )
         )
-        gt_mask = _load_ground_truth_mask(sample, res.heatmap.shape)
+        gt_mask = _load_ground_truth_mask(sample, res.heatmap.shape, perturbation=config)
         if gt_mask is not None:
             pixel_targets.append(gt_mask)
             pixel_scores.append(res.heatmap)
@@ -296,7 +316,7 @@ def evaluate_condition(
 
 
 def _save_example_overlays(
-    inspector: PatchMahalanobisInspector,
+    inspector: PatchInspector,
     test_samples: Sequence[Sample],
     threshold: float,
     output_dir: Path,
@@ -340,6 +360,31 @@ def _save_example_overlays(
     return saved
 
 
+def build_inspector(
+    detector: str = "mahalanobis",
+    normalize_lighting: bool = False,
+    max_memory_patches: int = 4096,
+    n_neighbors: int = 3,
+) -> PatchInspector:
+    """Instantiate a detector by name."""
+    if detector == "mahalanobis":
+        return PatchMahalanobisInspector(normalize_lighting=normalize_lighting)
+    if detector == "knn":
+        return PatchKNNInspector(
+            normalize_lighting=normalize_lighting,
+            max_memory_patches=max_memory_patches,
+            n_neighbors=n_neighbors,
+        )
+    raise ValueError(f"Unsupported detector '{detector}'. Choose 'mahalanobis' or 'knn'.")
+
+
+def _condition_configs(include_unaligned: bool) -> list[PerturbationConfig]:
+    configs = list(DEFAULT_PERTURBATIONS.values())
+    if include_unaligned:
+        configs.extend(UNALIGNED_PERTURBATIONS.values())
+    return configs
+
+
 def run_evaluation(
     data_root: Path,
     category: str = "bottle",
@@ -347,24 +392,32 @@ def run_evaluation(
     val_fraction: float = 0.2,
     quantile: float = 0.95,
     normalize_lighting: bool = False,
+    detector: str = "mahalanobis",
+    include_unaligned: bool = False,
+    max_memory_patches: int = 4096,
+    n_neighbors: int = 3,
 ) -> dict[str, object]:
-    """Fit baseline, calibrate threshold on val_good, and evaluate all conditions."""
+    """Fit detector, calibrate threshold on val_good, and evaluate all conditions."""
     train_fit, val_good, test_samples = load_mvtec_category(
         data_root=data_root,
         category=category,
         val_fraction=val_fraction,
     )
-    inspector = PatchMahalanobisInspector(normalize_lighting=normalize_lighting).fit(
-        [s.path for s in train_fit]
-    )
+    inspector = build_inspector(
+        detector=detector,
+        normalize_lighting=normalize_lighting,
+        max_memory_patches=max_memory_patches,
+        n_neighbors=n_neighbors,
+    ).fit([s.path for s in train_fit])
     threshold = inspector.calibrate_threshold([s.path for s in val_good], quantile=quantile)
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    model_path = output_dir / "baseline.pt"
+    ckpt_name = "knn.pt" if detector == "knn" else "baseline.pt"
+    model_path = output_dir / ckpt_name
     inspector.save(model_path)
 
     all_metrics: list[ConditionMetrics] = []
-    for cfg in DEFAULT_PERTURBATIONS.values():
+    for cfg in _condition_configs(include_unaligned):
         metrics, _ = evaluate_condition(inspector, test_samples, cfg, threshold)
         all_metrics.append(metrics)
 
@@ -372,6 +425,7 @@ def run_evaluation(
 
     report = {
         "category": category,
+        "detector": detector,
         "normalize_lighting": normalize_lighting,
         "splits": {
             "train_fit": len(train_fit),
@@ -394,35 +448,101 @@ def run_evaluation(
     return report
 
 
+def run_benchmark(
+    data_root: Path,
+    category: str = "bottle",
+    output_dir: Path = Path("outputs"),
+    val_fraction: float = 0.2,
+    quantile: float = 0.95,
+    normalize_lighting: bool = False,
+    include_unaligned: bool = True,
+    max_memory_patches: int = 4096,
+    n_neighbors: int = 3,
+) -> dict[str, object]:
+    """Benchmark PatchMahalanobisInspector vs. PatchKNNInspector on identical splits."""
+    configs = _condition_configs(include_unaligned)
+
+    mah_report = run_evaluation(
+        data_root=data_root,
+        category=category,
+        output_dir=output_dir / "mahalanobis",
+        val_fraction=val_fraction,
+        quantile=quantile,
+        normalize_lighting=normalize_lighting,
+        detector="mahalanobis",
+        include_unaligned=include_unaligned,
+    )
+    knn_report = run_evaluation(
+        data_root=data_root,
+        category=category,
+        output_dir=output_dir / "knn",
+        val_fraction=val_fraction,
+        quantile=quantile,
+        normalize_lighting=normalize_lighting,
+        detector="knn",
+        include_unaligned=include_unaligned,
+        max_memory_patches=max_memory_patches,
+        n_neighbors=n_neighbors,
+    )
+
+    mah_by_cond = {c["condition"]: c for c in mah_report["conditions"]}
+    knn_by_cond = {c["condition"]: c for c in knn_report["conditions"]}
+    comparison: list[dict[str, object]] = []
+    for cfg in configs:
+        m = mah_by_cond[cfg.name]
+        k = knn_by_cond[cfg.name]
+        comparison.append(
+            {
+                "condition": cfg.name,
+                "mahalanobis_auroc": m["auroc"],
+                "knn_auroc": k["auroc"],
+                "mahalanobis_pixel_auroc": m["pixel_auroc"],
+                "knn_pixel_auroc": k["pixel_auroc"],
+                "mahalanobis_frr": m["false_reject_rate"],
+                "knn_frr": k["false_reject_rate"],
+                "mahalanobis_tpr": m["true_positive_rate"],
+                "knn_tpr": k["true_positive_rate"],
+            }
+        )
+
+    benchmark_report = {
+        "category": category,
+        "normalize_lighting": normalize_lighting,
+        "include_unaligned": include_unaligned,
+        "splits": mah_report["splits"],
+        "detectors": {
+            "mahalanobis": {
+                "threshold": mah_report["calibration"]["threshold"],
+                "model_path": mah_report["model_path"],
+            },
+            "knn": {
+                "threshold": knn_report["calibration"]["threshold"],
+                "model_path": knn_report["model_path"],
+                "max_memory_patches": max_memory_patches,
+                "n_neighbors": n_neighbors,
+            },
+        },
+        "comparison": comparison,
+        "reports": {
+            "mahalanobis": mah_report,
+            "knn": knn_report,
+        },
+    }
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    bench_path = output_dir / "benchmark.json"
+    bench_path.write_text(json.dumps(benchmark_report, indent=2), encoding="utf-8")
+    return benchmark_report
+
+
 def _fmt_opt(value: float | None, width: int = 6) -> str:
     return f"{value:{width}.3f}" if value is not None else f"{'N/A':>{width}s}"
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Evaluate PyTorch MVTec AD inspection baseline.")
-    parser.add_argument("--data-root", type=Path, default=Path("data/mvtec_ad"))
-    parser.add_argument("--category", type=str, default="bottle")
-    parser.add_argument("--output-dir", type=Path, default=Path("outputs"))
-    parser.add_argument("--val-fraction", type=float, default=0.2)
-    parser.add_argument("--quantile", type=float, default=0.95)
-    parser.add_argument(
-        "--normalize-lighting",
-        action="store_true",
-        help="Apply local illumination + channel z-normalization before feature extraction.",
-    )
-    args = parser.parse_args(argv)
-
-    report = run_evaluation(
-        data_root=args.data_root,
-        category=args.category,
-        output_dir=args.output_dir,
-        val_fraction=args.val_fraction,
-        quantile=args.quantile,
-        normalize_lighting=args.normalize_lighting,
-    )
-
+def _print_condition_table(report: dict[str, object]) -> None:
     print(
         f"Category: {report['category']} | "
+        f"detector={report.get('detector', 'mahalanobis')} | "
         f"train_fit={report['splits']['train_fit']}, "
         f"val_good={report['splits']['val_good']}, "
         f"test={report['splits']['test_total']} | "
@@ -467,6 +587,98 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"{c['condition']:16s} | {d['defect_type']:14s} | {d['count']:5d} | {auroc_s} | "
                     f"{ap_s} | {pix_auc} | {best_iou} | {thr_iou} | {tpr_str:>18s}"
                 )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Evaluate PyTorch MVTec AD inspection detectors.")
+    parser.add_argument("--data-root", type=Path, default=Path("data/mvtec_ad"))
+    parser.add_argument("--category", type=str, default="bottle")
+    parser.add_argument("--output-dir", type=Path, default=Path("outputs"))
+    parser.add_argument("--val-fraction", type=float, default=0.2)
+    parser.add_argument("--quantile", type=float, default=0.95)
+    parser.add_argument(
+        "--detector",
+        type=str,
+        default="mahalanobis",
+        choices=("mahalanobis", "knn"),
+        help="Detector architecture to fit and evaluate (default: mahalanobis).",
+    )
+    parser.add_argument(
+        "--include-unaligned",
+        action="store_true",
+        help="Also evaluate rotation conditions (rotate_90, rotate_180).",
+    )
+    parser.add_argument(
+        "--benchmark",
+        action="store_true",
+        help="Benchmark PatchMahalanobisInspector vs. PatchKNNInspector across all conditions.",
+    )
+    parser.add_argument(
+        "--max-memory-patches",
+        type=int,
+        default=4096,
+        help="Coreset memory bank size for PatchKNNInspector (default: 4096).",
+    )
+    parser.add_argument(
+        "--n-neighbors",
+        type=int,
+        default=3,
+        help="Number of nearest neighbors averaged by PatchKNNInspector (default: 3).",
+    )
+    parser.add_argument(
+        "--normalize-lighting",
+        action="store_true",
+        help="Apply local illumination + channel z-normalization before feature extraction.",
+    )
+    args = parser.parse_args(argv)
+
+    if args.benchmark:
+        bench = run_benchmark(
+            data_root=args.data_root,
+            category=args.category,
+            output_dir=args.output_dir,
+            val_fraction=args.val_fraction,
+            quantile=args.quantile,
+            normalize_lighting=args.normalize_lighting,
+            include_unaligned=True,
+            max_memory_patches=args.max_memory_patches,
+            n_neighbors=args.n_neighbors,
+        )
+        print(
+            f"Benchmark ({bench['category']}) | "
+            f"Mahalanobis thr={bench['detectors']['mahalanobis']['threshold']:.4f} | "
+            f"PatchKNN thr={bench['detectors']['knn']['threshold']:.4f}"
+        )
+        print("-" * 102)
+        print(
+            f"{'Condition':16s} | {'MahAUC':>6s} | {'KNNAUC':>6s} | "
+            f"{'MahPix':>6s} | {'KNNPix':>6s} | {'MahFRR':>6s} | {'KNNFRR':>6s} | "
+            f"{'MahTPR':>6s} | {'KNNTPR':>6s}"
+        )
+        print("-" * 102)
+        for row in bench["comparison"]:
+            print(
+                f"{row['condition']:16s} | {row['mahalanobis_auroc']:6.3f} | {row['knn_auroc']:6.3f} | "
+                f"{_fmt_opt(row['mahalanobis_pixel_auroc'], 6)} | "
+                f"{_fmt_opt(row['knn_pixel_auroc'], 6)} | "
+                f"{row['mahalanobis_frr']:6.3f} | {row['knn_frr']:6.3f} | "
+                f"{row['mahalanobis_tpr']:6.3f} | {row['knn_tpr']:6.3f}"
+            )
+        return 0
+
+    report = run_evaluation(
+        data_root=args.data_root,
+        category=args.category,
+        output_dir=args.output_dir,
+        val_fraction=args.val_fraction,
+        quantile=args.quantile,
+        normalize_lighting=args.normalize_lighting,
+        detector=args.detector,
+        include_unaligned=args.include_unaligned,
+        max_memory_patches=args.max_memory_patches,
+        n_neighbors=args.n_neighbors,
+    )
+    _print_condition_table(report)
     return 0
 
 

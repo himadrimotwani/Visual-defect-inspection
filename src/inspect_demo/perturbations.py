@@ -12,7 +12,7 @@ class PerturbationConfig:
     """Configuration for a controlled image perturbation."""
 
     name: str
-    kind: str  # "none", "blur", "brightness", "uneven_lighting"
+    kind: str  # "none", "blur", "brightness", "uneven_lighting", "rotate"
     param: float = 0.0
     contrast: float = 1.0
 
@@ -30,6 +30,11 @@ DEFAULT_PERTURBATIONS: dict[str, PerturbationConfig] = {
     "lighting_uneven": PerturbationConfig(
         name="lighting_uneven", kind="uneven_lighting", param=0.45
     ),
+}
+
+UNALIGNED_PERTURBATIONS: dict[str, PerturbationConfig] = {
+    "rotate_90": PerturbationConfig(name="rotate_90", kind="rotate", param=90.0),
+    "rotate_180": PerturbationConfig(name="rotate_180", kind="rotate", param=180.0),
 }
 
 
@@ -53,4 +58,14 @@ def apply_perturbation(image: Image.Image, config: PerturbationConfig) -> Image.
         gain = 1.0 + config.param * x
         arr = np.clip(arr * gain, 0.0, 255.0).astype(np.uint8)
         return Image.fromarray(arr, mode="RGB")
+    if config.kind == "rotate":
+        angle = float(config.param) % 360.0
+        if np.isclose(angle, 90.0):
+            return rgb.transpose(Image.Transpose.ROTATE_90)
+        if np.isclose(angle, 180.0):
+            return rgb.transpose(Image.Transpose.ROTATE_180)
+        if np.isclose(angle, 270.0):
+            return rgb.transpose(Image.Transpose.ROTATE_270)
+        bg = rgb.getpixel((0, 0))
+        return rgb.rotate(angle, resample=Image.Resampling.BILINEAR, fillcolor=bg)
     raise ValueError(f"Unsupported perturbation kind: {config.kind}")

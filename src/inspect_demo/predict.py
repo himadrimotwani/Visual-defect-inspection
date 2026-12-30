@@ -13,8 +13,13 @@ import numpy as np
 from PIL import Image
 
 from inspect_demo.dataset import IMAGE_EXTENSIONS
-from inspect_demo.model import PatchMahalanobisInspector
-from inspect_demo.perturbations import DEFAULT_PERTURBATIONS, PerturbationConfig, apply_perturbation
+from inspect_demo.model import load_inspector
+from inspect_demo.perturbations import (
+    DEFAULT_PERTURBATIONS,
+    UNALIGNED_PERTURBATIONS,
+    PerturbationConfig,
+    apply_perturbation,
+)
 from inspect_demo.visualize import render_heatmap_overlay
 
 
@@ -130,15 +135,16 @@ def run_prediction(
             f"Model checkpoint not found at {model_path}. "
             "Run `PYTHONPATH=src python3 -m inspect_demo.evaluate` first or pass --model."
         )
-    if perturbation_name not in DEFAULT_PERTURBATIONS:
+    all_perturbations = {**DEFAULT_PERTURBATIONS, **UNALIGNED_PERTURBATIONS}
+    if perturbation_name not in all_perturbations:
         raise ValueError(
             f"Unknown perturbation '{perturbation_name}'. "
-            f"Choose from: {sorted(DEFAULT_PERTURBATIONS)}"
+            f"Choose from: {sorted(all_perturbations)}"
         )
 
-    inspector = PatchMahalanobisInspector.load(model_path)
+    inspector = load_inspector(model_path)
     effective_threshold = float(threshold) if threshold is not None else inspector.threshold
-    perturbation: PerturbationConfig = DEFAULT_PERTURBATIONS[perturbation_name]
+    perturbation: PerturbationConfig = all_perturbations[perturbation_name]
     image_items = collect_input_images(inputs, recursive=recursive)
 
     used_heatmap_paths: set[Path] = set()
@@ -190,6 +196,7 @@ def run_prediction(
 
     report: dict[str, object] = {
         "model_path": str(model_path),
+        "detector": inspector.detector_name,
         "normalize_lighting": inspector.normalize_lighting,
         "perturbation": perturbation_name,
         "threshold": effective_threshold,
@@ -255,7 +262,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--model",
         type=Path,
         default=Path("outputs/baseline.pt"),
-        help="Path to fitted PatchMahalanobisInspector checkpoint (default: outputs/baseline.pt).",
+        help="Path to fitted inspector checkpoint (Mahalanobis or k-NN; default: outputs/baseline.pt).",
     )
     parser.add_argument(
         "--threshold",
@@ -267,7 +274,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--perturbation",
         type=str,
         default="original",
-        choices=sorted(DEFAULT_PERTURBATIONS),
+        choices=sorted({**DEFAULT_PERTURBATIONS, **UNALIGNED_PERTURBATIONS}),
         help="Optional controlled perturbation to apply before scoring (default: original).",
     )
     parser.add_argument(
@@ -325,6 +332,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         summary = report["summary"]
         print(
             f"Model: {report['model_path']} | "
+            f"detector={report['detector']} | "
             f"normalize_lighting={report['normalize_lighting']} | "
             f"perturbation={report['perturbation']} | "
             f"threshold={thr_str}"

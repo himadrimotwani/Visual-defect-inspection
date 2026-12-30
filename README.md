@@ -51,7 +51,22 @@ To also show the side-by-side aggregate metrics comparison table inside the app,
 PYTHONPATH=src python3 -m inspect_demo.evaluate --normalize-lighting --output-dir outputs/normalized
 ```
 
-### 5. Run Standalone Single-Image or Batch Prediction (`predict`)
+### 5. Benchmark `PatchKNNInspector` vs. `PatchMahalanobisInspector`
+
+`PatchKNNInspector` builds a spatial-invariant PatchCore-lite memory bank (local `1x1`/`3x3`/`5x5` neighborhood context, global covariance whitening, and greedy farthest-point coreset subsampling) so patch comparisons do not rely on fixed pixel alignment. Run the side-by-side benchmark across standard and rotated conditions (`rotate_90`, `rotate_180`):
+
+```bash
+PYTHONPATH=src python3 -m inspect_demo.evaluate --benchmark --output-dir outputs/benchmark
+```
+
+Or evaluate `PatchKNNInspector` alone and inspect images with the resulting `outputs/knn/knn.pt` checkpoint:
+
+```bash
+PYTHONPATH=src python3 -m inspect_demo.evaluate --detector knn --include-unaligned --output-dir outputs/knn
+PYTHONPATH=src python3 -m inspect_demo.predict data/mvtec_ad/bottle/test/good/000.png --model outputs/knn/knn.pt --perturbation rotate_90
+```
+
+### 6. Run Standalone Single-Image or Batch Prediction (`predict`)
 
 Inspect a single image or an entire folder using a saved checkpoint (`outputs/baseline.pt` by default), with optional JSON/CSV exports and heatmap overlay saving:
 
@@ -63,7 +78,7 @@ PYTHONPATH=src python3 -m inspect_demo.predict data/mvtec_ad/bottle/test/broken_
 PYTHONPATH=src python3 -m inspect_demo.predict data/mvtec_ad/bottle/test --recursive --model outputs/baseline.pt --heatmap-dir outputs/heatmaps --json-out outputs/predictions.json --csv-out outputs/predictions.csv
 ```
 
-### 6. Run Tests (Synthetic Unit/Integration Suite)
+### 7. Run Tests (Synthetic Unit/Integration Suite)
 
 Unit and integration tests use deterministic synthetic images (separate from the measured MVTec AD results below):
 
@@ -127,9 +142,26 @@ Measured on the same `bottle` splits (`threshold = 7.1256` from `val_good`) usin
 
 Note: `lighting_bright` (1.40x) still triggers false rejects because the bright white background (`~240`) clips at `255`, altering highlight ratios nonlinearly; `lighting_dark` (`FRR 1.000 -> 0.000`) and `lighting_uneven` (`FRR 1.000 -> 0.150`) improve dramatically.
 
+### Spatial-Invariant `PatchKNNInspector` vs. `PatchMahalanobisInspector` Benchmark
+
+Measured on `data/mvtec_ad/bottle` (`train_fit=167`, `val_good=42`, `test=83`) with `PYTHONPATH=src python3 -m inspect_demo.evaluate --benchmark --output-dir outputs/benchmark` (`PatchMahalanobisInspector` threshold `4.6057`, `PatchKNNInspector` threshold `1.6428`, `max_memory_patches=4096`, `n_neighbors=3`):
+
+| Condition | Mah AUROC | KNN AUROC | Mah PixAUC | KNN PixAUC | Mah FRR | KNN FRR | Mah TPR | KNN TPR |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `original` | 0.989 | 0.944 | 0.958 | 0.856 | 0.000 | 0.000 | 0.921 | 0.825 |
+| `blur_mild` | 0.988 | 0.876 | 0.957 | 0.855 | 0.000 | 0.200 | 0.873 | 0.794 |
+| `blur_strong` | 0.961 | 0.760 | 0.939 | 0.821 | 0.050 | 0.750 | 0.857 | 0.873 |
+| `lighting_bright` | 0.937 | 0.921 | 0.830 | 0.819 | 1.000 | 1.000 | 1.000 | 1.000 |
+| `lighting_dark` | 0.692 | 0.713 | 0.259 | 0.409 | 1.000 | 1.000 | 1.000 | 1.000 |
+| `lighting_uneven` | 0.724 | 0.912 | 0.659 | 0.653 | 1.000 | 1.000 | 1.000 | 1.000 |
+| `rotate_90` | 0.963 | 0.944 | 0.859 | 0.856 | 1.000 | 0.000 | 1.000 | 0.810 |
+| `rotate_180` | 0.926 | 0.944 | 0.873 | 0.856 | 1.000 | 0.000 | 1.000 | 0.825 |
+
+On aligned `original` images, per-location `PatchMahalanobisInspector` leads (`AUROC 0.989`, `TPR 0.921` vs. `0.944`, `0.825`). Under 90° and 180° rotation (`rotate_90`, `rotate_180`), `PatchMahalanobisInspector`'s false-reject rate spikes from `0.000` to `1.000` (all 20 normal bottles rejected), while spatial-invariant `PatchKNNInspector` preserves `0.944` AUROC, `0.856` Pixel AUROC, and `0.000` FRR.
+
 ## Known Limitations
 
 - **Lighting sensitivity**: Because the baseline models raw local RGB/edge statistics per spatial location without photometric normalization or domain-invariant pretrained features, global or uneven illumination changes immediately trigger false rejects.
-- **Spatial alignment assumption**: Per-location Gaussian modeling assumes centered, consistently oriented objects (true for MVTec AD `bottle`, but brittle for unaligned parts).
+- **Spatial alignment trade-off**: Per-location Gaussian modeling (`PatchMahalanobisInspector`) assumes centered, consistently oriented objects (`FRR 1.000` under `rotate_90`/`rotate_180`); `PatchKNNInspector` eliminates this orientation sensitivity (`FRR 0.000` under rotation) at a modest accuracy trade-off on aligned `original` images (`AUROC 0.944` vs. `0.989`) because locally dark defects can resemble normal dark rim patches.
 - **Blur attenuation of small defects**: Downsampling to `256x256` and `32x32` patch grids smooths fine defects, and additional Gaussian blur increases missed defects from `5/63` to `9/63`.
 - **Single-category scope**: Evaluated only on `bottle`; other MVTec AD categories with rotation or texture variation (e.g., `hazelnut`, `screw`) are not yet tested.

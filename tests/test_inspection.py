@@ -25,23 +25,32 @@ from inspect_demo.evaluate import (
     SamplePrediction,
     compute_defect_type_breakdown,
     compute_pixel_metrics,
+    run_benchmark,
     run_evaluation,
 )
-from inspect_demo.model import PatchMahalanobisInspector
-from inspect_demo.perturbations import DEFAULT_PERTURBATIONS, apply_perturbation
+from inspect_demo.model import PatchKNNInspector, PatchMahalanobisInspector, load_inspector
+from inspect_demo.perturbations import (
+    DEFAULT_PERTURBATIONS,
+    UNALIGNED_PERTURBATIONS,
+    apply_perturbation,
+)
 from inspect_demo.predict import collect_input_images, main as predict_main, run_prediction
 from inspect_demo.visualize import render_heatmap_overlay
 
 
 def _make_synthetic_bottle(
-    path: Path, defect: bool = False, contrast: float = 1.0
+    path: Path,
+    defect: bool = False,
+    contrast: float = 1.0,
+    center: tuple[int, int] = (64, 64),
 ) -> None:
-    """Create a deterministic synthetic centered object image for unit testing."""
+    """Create a deterministic synthetic object image for unit testing."""
+    cx, cy = center
     img = Image.new("RGB", (128, 128), color=(240, 240, 240))
     draw = ImageDraw.Draw(img)
-    draw.ellipse((32, 32, 96, 96), fill=(40, 40, 45))
+    draw.ellipse((cx - 32, cy - 32, cx + 32, cy + 32), fill=(40, 40, 45))
     if defect:
-        draw.rectangle((56, 56, 72, 72), fill=(245, 30, 30))
+        draw.rectangle((cx - 8, cy - 8, cx + 8, cy + 8), fill=(245, 30, 30))
     if contrast != 1.0:
         img = ImageEnhance.Contrast(img).enhance(contrast)
     img.save(path)
@@ -699,6 +708,176 @@ class InspectionTests(unittest.TestCase):
 
             with self.assertRaises(FileNotFoundError):
                 run_prediction([test_img], model_path=root / "does_not_exist.pt")
+
+    def test_patch_knn_inspector_coreset_roundtrip_and_dispatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            train_paths = []
+            for i in range(4):
+                p = root / f"train_{i}.png"
+                _make_synthetic_bottle(p, defect=False, contrast=0.95 + 0.03 * i)
+                train_paths.append(p)
+            val_paths = train_paths[:2]
+            defect_path = root / "defect.png"
+            _make_synthetic_bottle(defect_path, defect=True)
+
+            knn = PatchKNNInspector(
+                image_size=128,
+                grid_size=16,
+                max_memory_patches=256,
+                n_neighbors=3,
+            ).fit(train_paths)
+            self.assertIsNotNone(knn.memory_bank)
+            self.assertLessEqual(knn.memory_bank.shape[0], 256)
+
+            thr = knn.calibrate_threshold(val_paths, quantile=0.95)
+            self.assertGreaterEqual(thr, 0.0)
+
+            with Image.open(val_paths[0]) as normal_img, Image.open(defect_path) as defect_img:
+                normal_res = knn.score_image(normal_img)
+                defect_res = knn.score_image(defect_img)
+
+            self.assertEqual(normal_res.heatmap.shape, (128, 128))
+            self.assertGreater(defect_res.score, normal_res.score)
+            self.assertTrue(defect_res.is_anomaly)
+
+            ckpt = root / "knn.pt"
+            knn.save(ckpt)
+            reloaded = load_inspector(ckpt)
+            self.assertIsInstance(reloaded, PatchKNNInspector)
+            with Image.open(defect_path) as defect_img:
+                reloaded_res = reloaded.score_image(defect_img)
+            self.assertAlmostEqual(reloaded_res.score, defect_res.score, places=5)
+
+            with self.assertRaises(ValueError):
+                PatchMahalanobisInspector.load(ckpt)
+
+            # predict CLI/runner should transparently load PatchKNNInspector checkpoints
+            pred_report = run_prediction([val_paths[0], defect_path], model_path=ckpt)
+            self.assertEqual(pred_report["detector"], "knn")
+            self.assertEqual(pred_report["summary"]["total"], 2)
+            self.assertEqual(pred_report["predictions"][1]["verdict"], "REJECT")
+
+    def test_patch_knn_spatial_invariance_vs_mahalanobis_on_unaligned_objects(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Off-center object in train/val so 90/180-degree rotations misalign spatial coordinates.
+            train_paths = []
+            for i in range(6):
+                p = root / f"train_{i}.png"
+                _make_synthetic_bottle(
+                    p, defect=False, contrast=0.95 + 0.02 * i, center=(46, 50)
+                )
+                train_paths.append(p)
+            val_paths = []
+            for i, c in enumerate((0.94, 1.00, 1.06)):
+                p = root / f"val_{i}.png"
+                _make_synthetic_bottle(p, defect=False, contrast=c, center=(46, 50))
+                val_paths.append(p)
+
+            normal_test = root / "normal_test.png"
+            defect_test = root / "defect_test.png"
+            _make_synthetic_bottle(normal_test, defect=False, contrast=1.0, center=(46, 50))
+            _make_synthetic_bottle(defect_test, defect=True, contrast=1.0, center=(46, 50))
+
+            mah = PatchMahalanobisInspector(image_size=128, grid_size=16).fit(train_paths)
+            mah.calibrate_threshold(val_paths, quantile=0.95)
+            knn = PatchKNNInspector(
+                image_size=128, grid_size=16, max_memory_patches=1024, n_neighbors=3
+            ).fit(train_paths)
+            knn.calibrate_threshold(val_paths, quantile=0.95)
+
+            with Image.open(normal_test) as n_img, Image.open(defect_test) as d_img:
+                knn_orig_n = knn.score_image(n_img).score
+                knn_rot90_n = knn.score_image(n_img, UNALIGNED_PERTURBATIONS["rotate_90"]).score
+                knn_rot180_n = knn.score_image(n_img, UNALIGNED_PERTURBATIONS["rotate_180"]).score
+                knn_rot90_d = knn.score_image(d_img, UNALIGNED_PERTURBATIONS["rotate_90"]).score
+
+                mah_orig_n = mah.score_image(n_img).score
+                mah_rot90_n = mah.score_image(n_img, UNALIGNED_PERTURBATIONS["rotate_90"]).score
+
+            # PatchKNN is invariant to 90/180-degree rotations and still separates rotated defects.
+            self.assertAlmostEqual(knn_rot90_n, knn_orig_n, places=4)
+            self.assertAlmostEqual(knn_rot180_n, knn_orig_n, places=4)
+            self.assertLess(knn_rot90_n, knn.threshold)
+            self.assertGreater(knn_rot90_d, knn.threshold)
+
+            # Mahalanobis spikes sharply when the off-center object rotates into new spatial cells.
+            self.assertGreater(mah_rot90_n, mah.threshold)
+            self.assertGreater(mah_rot90_n, mah_orig_n * 2.0)
+
+    def test_run_benchmark_compares_mahalanobis_and_knn_with_rotated_masks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_root = root / "mvtec"
+            cat = data_root / "bottle"
+            (cat / "train" / "good").mkdir(parents=True)
+            (cat / "test" / "good").mkdir(parents=True)
+            (cat / "test" / "broken_small").mkdir(parents=True)
+            (cat / "ground_truth" / "broken_small").mkdir(parents=True)
+
+            for i in range(10):
+                _make_synthetic_bottle(
+                    cat / "train" / "good" / f"{i:03d}.png",
+                    defect=False,
+                    contrast=0.92 + 0.02 * i,
+                    center=(46, 50),
+                )
+            for i in range(2):
+                _make_synthetic_bottle(
+                    cat / "test" / "good" / f"{i:03d}.png",
+                    defect=False,
+                    contrast=0.99 + 0.02 * i,
+                    center=(46, 50),
+                )
+                _make_synthetic_bottle(
+                    cat / "test" / "broken_small" / f"{i:03d}.png",
+                    defect=True,
+                    center=(46, 50),
+                )
+                mask = Image.new("L", (128, 128), 0)
+                ImageDraw.Draw(mask).rectangle((38, 42, 54, 58), fill=255)
+                mask.save(cat / "ground_truth" / "broken_small" / f"{i:03d}_mask.png")
+
+            out_dir = root / "outputs"
+            bench = run_benchmark(
+                data_root=data_root,
+                category="bottle",
+                output_dir=out_dir,
+                include_unaligned=True,
+                max_memory_patches=2048,
+            )
+
+            bench_file = out_dir / "benchmark.json"
+            self.assertTrue(bench_file.exists())
+            self.assertTrue((out_dir / "mahalanobis" / "baseline.pt").exists())
+            self.assertTrue((out_dir / "knn" / "knn.pt").exists())
+
+            by_cond = {row["condition"]: row for row in bench["comparison"]}
+            self.assertIn("rotate_90", by_cond)
+            self.assertIn("rotate_180", by_cond)
+            rot90 = by_cond["rotate_90"]
+            self.assertAlmostEqual(rot90["knn_frr"], 0.0)
+            self.assertAlmostEqual(rot90["knn_tpr"], 1.0)
+            self.assertGreater(rot90["mahalanobis_frr"], rot90["knn_frr"])
+            self.assertGreater(rot90["knn_pixel_auroc"], 0.9)
+
+            # Single-detector knn evaluation with include_unaligned=True
+            knn_only_dir = root / "knn_only"
+            knn_report = run_evaluation(
+                data_root=data_root,
+                category="bottle",
+                output_dir=knn_only_dir,
+                detector="knn",
+                include_unaligned=True,
+                max_memory_patches=2048,
+            )
+            self.assertEqual(knn_report["detector"], "knn")
+            self.assertTrue((knn_only_dir / "knn.pt").exists())
+            self.assertEqual(
+                len(knn_report["conditions"]),
+                len(DEFAULT_PERTURBATIONS) + len(UNALIGNED_PERTURBATIONS),
+            )
 
 
 if __name__ == "__main__":
