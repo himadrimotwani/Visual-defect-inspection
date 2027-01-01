@@ -1,6 +1,6 @@
-# MVTec AD Visual Defect Inspection Demo (`bottle`)
+# MVTec AD Visual Defect Inspection Demo
 
-A lightweight, reproducible PyTorch baseline and interactive inspection demo for industrial visual defect detection on the **MVTec AD `bottle`** category.
+A lightweight, reproducible PyTorch baseline and interactive inspection demo for industrial visual defect detection on **MVTec AD** (defaulting to `bottle`, with multi-category support for `hazelnut`, `metal_nut`, `pill`, and any other downloaded MVTec AD category).
 
 ## Problem
 
@@ -18,18 +18,28 @@ This project:
 
 Requires Python 3.11+ with `torch`, `numpy`, `pillow`, `scikit-learn`, and `streamlit` (see `pyproject.toml`).
 
-### 2. Download MVTec AD (`bottle`)
+### 2. Download MVTec AD (`bottle` and optional additional categories)
 
 ```bash
 python3 -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='foersben/mvtec-ad', repo_type='dataset', allow_patterns='bottle/**', local_dir='data/mvtec_ad')"
 ```
 
+To also inspect or evaluate additional MVTec AD categories (for example `hazelnut`, `metal_nut`, or `pill`), pass additional patterns such as `allow_patterns=['bottle/**', 'hazelnut/**', 'metal_nut/**', 'pill/**']`.
+
 ### 3. Run the Reproducible Evaluation
 
-Fits the baseline on `train_fit` (167 normal images), calibrates the threshold on `val_good` (42 normal images), evaluates all 83 test images across 6 conditions, and writes `outputs/baseline.pt`, `outputs/metrics.json`, and `outputs/examples/*.png`:
+Fits the baseline on `train_fit` (167 normal images for `bottle`), calibrates the threshold on `val_good` (42 normal images), evaluates all 83 test images across 6 conditions, and writes `outputs/baseline.pt`, `outputs/metrics.json`, and `outputs/examples/*.png`:
 
 ```bash
 PYTHONPATH=src python3 -m inspect_demo.evaluate
+```
+
+To evaluate a specific category or multiple categories (writing per-category checkpoints/metrics under `outputs/<category>/` plus `outputs/multi_category_summary.json`):
+
+```bash
+PYTHONPATH=src python3 -m inspect_demo.evaluate --category hazelnut
+PYTHONPATH=src python3 -m inspect_demo.evaluate --categories bottle hazelnut metal_nut
+PYTHONPATH=src python3 -m inspect_demo.evaluate --all-categories
 ```
 
 ### 4. Launch the Interactive Demo
@@ -38,7 +48,7 @@ PYTHONPATH=src python3 -m inspect_demo.evaluate
 streamlit run app.py
 ```
 
-The demo supports switching between **Side-by-Side Comparison**, **Baseline**, and **Lighting-Normalized** modes (auto-fitting a missing mode in memory from `train_fit` / `val_good` if only one checkpoint is saved on disk), and includes one-click presets to inspect:
+The demo auto-discovers downloaded MVTec AD categories under `data/mvtec_ad` via the **MVTec AD Category** selector, loads category-scoped checkpoints/metrics (auto-fitting in memory when a category has not been pre-evaluated yet), and supports switching between **Side-by-Side Comparison**, **Baseline**, and **Lighting-Normalized** modes. It also displays a **Multi-Category Overview** table whenever metrics exist for multiple categories, and includes one-click presets to inspect:
 - **Normal Image (Pass)** — `test/good/000.png` under `original`
 - **Real Defect (Detected)** — `test/broken_large/000.png` under `original`
 - **Lighting Change (False Positive)** — `test/good/000.png` under `lighting_bright`
@@ -164,4 +174,4 @@ On aligned `original` images, per-location `PatchMahalanobisInspector` leads (`A
 - **Lighting sensitivity**: Because the baseline models raw local RGB/edge statistics per spatial location without photometric normalization or domain-invariant pretrained features, global or uneven illumination changes immediately trigger false rejects.
 - **Spatial alignment trade-off**: Per-location Gaussian modeling (`PatchMahalanobisInspector`) assumes centered, consistently oriented objects (`FRR 1.000` under `rotate_90`/`rotate_180`); `PatchKNNInspector` eliminates this orientation sensitivity (`FRR 0.000` under rotation) at a modest accuracy trade-off on aligned `original` images (`AUROC 0.944` vs. `0.989`) because locally dark defects can resemble normal dark rim patches.
 - **Blur attenuation of small defects**: Downsampling to `256x256` and `32x32` patch grids smooths fine defects, and additional Gaussian blur increases missed defects from `5/63` to `9/63`.
-- **Single-category scope**: Evaluated only on `bottle`; other MVTec AD categories with rotation or texture variation (e.g., `hazelnut`, `screw`) are not yet tested.
+- **Measured benchmark scope**: The evaluation pipeline and Streamlit app support any MVTec AD category under `data/mvtec_ad`, while the measured tables above currently report `bottle` (the category downloaded locally in `data/mvtec_ad`).

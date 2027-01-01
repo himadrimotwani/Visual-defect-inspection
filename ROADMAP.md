@@ -9,4 +9,4 @@ Incremental improvements for the MVTec AD visual defect inspection project. Each
 - [x] **Day 4**: Add a side-by-side **Baseline vs. Lighting-Normalized** toggle/comparison view in `app.py`.
 - [x] **Day 5**: Add a standalone CLI command (`python -m inspect_demo.predict`) for single-image or folder batch inspection with JSON/CSV export and heatmap saving.
 - [x] **Day 6**: Add a spatial-invariant PatchCore-lite k-NN memory bank detector (`PatchKNNInspector`) for unaligned categories and benchmark it against `PatchMahalanobisInspector`.
-- [ ] **Day 7**: Extend `evaluate.py` and `app.py` to support selecting additional MVTec AD categories (e.g., `hazelnut`, `metal_nut`, `pill`).
+- [x] **Day 7**: Extend `evaluate.py` and `app.py` to support selecting additional MVTec AD categories (e.g., `hazelnut`, `metal_nut`, `pill`).

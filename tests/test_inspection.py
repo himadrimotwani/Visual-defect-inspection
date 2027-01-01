@@ -17,16 +17,21 @@ from streamlit.testing.v1 import AppTest
 
 from inspect_demo.compare import (
     build_condition_comparison_rows,
+    build_multi_category_overview_rows,
     compare_inspectors_on_image,
+    load_metrics_by_mode,
     load_or_fit_inspector_pair,
+    resolve_category_artifact_paths,
 )
-from inspect_demo.dataset import load_mvtec_category
+from inspect_demo.dataset import discover_mvtec_categories, load_mvtec_category
 from inspect_demo.evaluate import (
     SamplePrediction,
     compute_defect_type_breakdown,
     compute_pixel_metrics,
+    main as evaluate_main,
     run_benchmark,
     run_evaluation,
+    run_multi_category_evaluation,
 )
 from inspect_demo.model import PatchKNNInspector, PatchMahalanobisInspector, load_inspector
 from inspect_demo.perturbations import (
@@ -560,7 +565,8 @@ class InspectionTests(unittest.TestCase):
                 # Click Preset 5 (Dark Lighting recovery) and verify no errors
                 at.button[4].click().run()
                 self.assertFalse(at.exception)
-                self.assertEqual(at.selectbox[1].value, "lighting_dark")
+                self.assertEqual(at.selectbox(key="selected_category").value, "bottle")
+                self.assertEqual(at.selectbox[2].value, "lighting_dark")
 
                 # Switch between Baseline and Lighting-Normalized single modes
                 at.radio(key="inspection_mode").set_value("Baseline").run()
@@ -878,6 +884,248 @@ class InspectionTests(unittest.TestCase):
                 len(knn_report["conditions"]),
                 len(DEFAULT_PERTURBATIONS) + len(UNALIGNED_PERTURBATIONS),
             )
+
+    def test_discover_mvtec_categories_filters_incomplete_and_hidden_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_root = Path(tmp)
+            self.assertEqual(discover_mvtec_categories(data_root / "missing"), [])
+
+            # Valid categories
+            for cat_name in ("hazelnut", "bottle"):
+                cat = data_root / cat_name
+                (cat / "train" / "good").mkdir(parents=True)
+                (cat / "test" / "good").mkdir(parents=True)
+                _make_synthetic_bottle(cat / "train" / "good" / "000.png")
+                _make_synthetic_bottle(cat / "test" / "good" / "000.png")
+
+            # Hidden cache dir and incomplete directories should be ignored
+            (data_root / ".cache" / "train" / "good").mkdir(parents=True)
+            (data_root / ".cache" / "test" / "good").mkdir(parents=True)
+            _make_synthetic_bottle(data_root / ".cache" / "train" / "good" / "000.png")
+            _make_synthetic_bottle(data_root / ".cache" / "test" / "good" / "000.png")
+
+            (data_root / "empty_cat" / "train" / "good").mkdir(parents=True)
+            (data_root / "empty_cat" / "test" / "good").mkdir(parents=True)
+
+            (data_root / "no_test" / "train" / "good").mkdir(parents=True)
+            _make_synthetic_bottle(data_root / "no_test" / "train" / "good" / "000.png")
+
+            self.assertEqual(discover_mvtec_categories(data_root), ["bottle", "hazelnut"])
+
+    def test_multi_category_evaluation_cli_and_benchmark(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_root = root / "mvtec"
+            categories = {
+                "bottle": ("broken_small",),
+                "hazelnut": ("crack", "hole"),
+            }
+            for cat_name, defect_types in categories.items():
+                cat = data_root / cat_name
+                (cat / "train" / "good").mkdir(parents=True)
+                (cat / "test" / "good").mkdir(parents=True)
+                for i in range(6):
+                    _make_synthetic_bottle(
+                        cat / "train" / "good" / f"{i:03d}.png",
+                        defect=False,
+                        contrast=0.95 + 0.02 * i,
+                    )
+                for i in range(2):
+                    _make_synthetic_bottle(cat / "test" / "good" / f"{i:03d}.png", defect=False)
+                for d_type in defect_types:
+                    (cat / "test" / d_type).mkdir(parents=True)
+                    (cat / "ground_truth" / d_type).mkdir(parents=True)
+                    _make_synthetic_bottle(cat / "test" / d_type / "000.png", defect=True)
+                    mask = Image.new("L", (128, 128), 0)
+                    ImageDraw.Draw(mask).rectangle((56, 56, 72, 72), fill=255)
+                    mask.save(cat / "ground_truth" / d_type / "000_mask.png")
+
+            out_dir = root / "outputs"
+            stdout_buf = io.StringIO()
+            with mock.patch("sys.stdout", stdout_buf):
+                rc = evaluate_main(
+                    [
+                        "--data-root",
+                        str(data_root),
+                        "--categories",
+                        "bottle",
+                        "hazelnut",
+                        "--output-dir",
+                        str(out_dir),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            summary_path = out_dir / "multi_category_summary.json"
+            self.assertTrue(summary_path.exists())
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            self.assertEqual([c["category"] for c in summary["categories"]], ["bottle", "hazelnut"])
+            self.assertTrue((out_dir / "bottle" / "metrics.json").exists())
+            self.assertTrue((out_dir / "hazelnut" / "metrics.json").exists())
+
+            haz_metrics = json.loads((out_dir / "hazelnut" / "metrics.json").read_text(encoding="utf-8"))
+            orig_haz = next(c for c in haz_metrics["conditions"] if c["condition"] == "original")
+            self.assertEqual(
+                [d["defect_type"] for d in orig_haz["per_defect_type"]],
+                ["crack", "hole"],
+            )
+
+            bench_dir = root / "bench_outputs"
+            with mock.patch("sys.stdout", io.StringIO()):
+                rc_bench = evaluate_main(
+                    [
+                        "--data-root",
+                        str(data_root),
+                        "--all-categories",
+                        "--benchmark",
+                        "--max-memory-patches",
+                        "512",
+                        "--output-dir",
+                        str(bench_dir),
+                    ]
+                )
+            self.assertEqual(rc_bench, 0)
+            bench_summary = json.loads(
+                (bench_dir / "multi_category_benchmark.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(bench_summary["mode"], "benchmark")
+            self.assertEqual(
+                [c["category"] for c in bench_summary["categories"]],
+                ["bottle", "hazelnut"],
+            )
+            self.assertTrue((bench_dir / "bottle" / "benchmark.json").exists())
+            self.assertTrue((bench_dir / "hazelnut" / "benchmark.json").exists())
+
+    def test_category_artifact_resolution_prevents_cross_category_leakage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "outputs"
+            out_dir.mkdir(parents=True)
+            (out_dir / "baseline.pt").write_bytes(b"bottle-ckpt")
+            (out_dir / "metrics.json").write_text(
+                json.dumps(
+                    {
+                        "category": "bottle",
+                        "normalize_lighting": False,
+                        "conditions": [
+                            {
+                                "condition": "original",
+                                "auroc": 0.99,
+                                "pixel_auroc": 0.95,
+                                "false_reject_rate": 0.0,
+                                "true_positive_rate": 0.92,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            haz_dir = out_dir / "hazelnut"
+            haz_dir.mkdir(parents=True)
+            (haz_dir / "baseline.pt").write_bytes(b"hazelnut-ckpt")
+            (haz_dir / "metrics.json").write_text(
+                json.dumps(
+                    {
+                        "category": "hazelnut",
+                        "normalize_lighting": False,
+                        "conditions": [
+                            {
+                                "condition": "original",
+                                "auroc": 0.96,
+                                "pixel_auroc": 0.91,
+                                "false_reject_rate": 0.05,
+                                "true_positive_rate": 0.90,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            bottle_ckpts, bottle_metrics_paths = resolve_category_artifact_paths(out_dir, "bottle")
+            self.assertIn(out_dir / "baseline.pt", bottle_ckpts)
+            b_base, b_norm = load_metrics_by_mode(bottle_metrics_paths, category="bottle")
+            self.assertIsNotNone(b_base)
+            self.assertIsNone(b_norm)
+            self.assertEqual(b_base["category"], "bottle")
+
+            haz_ckpts, haz_metrics_paths = resolve_category_artifact_paths(out_dir, "hazelnut")
+            self.assertIn(haz_dir / "baseline.pt", haz_ckpts)
+            self.assertNotIn(out_dir / "baseline.pt", haz_ckpts)
+            h_base, _ = load_metrics_by_mode(haz_metrics_paths, category="hazelnut")
+            self.assertIsNotNone(h_base)
+            self.assertEqual(h_base["category"], "hazelnut")
+
+            pill_ckpts, pill_metrics_paths = resolve_category_artifact_paths(out_dir, "pill")
+            self.assertFalse(any(p.exists() for p in pill_ckpts))
+            p_base, p_norm = load_metrics_by_mode(pill_metrics_paths, category="pill")
+            self.assertIsNone(p_base)
+            self.assertIsNone(p_norm)
+
+            overview = build_multi_category_overview_rows(out_dir, ["bottle", "hazelnut", "pill"])
+            self.assertEqual([row["Category"] for row in overview], ["bottle", "hazelnut"])
+            self.assertEqual(overview[0]["Base AUROC"], "0.990")
+            self.assertEqual(overview[1]["Base AUROC"], "0.960")
+
+    def test_streamlit_app_category_switching_and_index_reset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_root = root / "mvtec"
+
+            # bottle: 5 test images; hazelnut: 2 test images (smaller test set)
+            for cat_name, good_count, defect_type in (("bottle", 4, "broken_small"), ("hazelnut", 1, "crack")):
+                cat = data_root / cat_name
+                (cat / "train" / "good").mkdir(parents=True)
+                (cat / "test" / "good").mkdir(parents=True)
+                (cat / "test" / defect_type).mkdir(parents=True)
+                (cat / "ground_truth" / defect_type).mkdir(parents=True)
+                for i in range(6):
+                    _make_synthetic_bottle(
+                        cat / "train" / "good" / f"{i:03d}.png",
+                        defect=False,
+                        contrast=0.9 + 0.03 * i,
+                    )
+                for i in range(good_count):
+                    _make_synthetic_bottle(cat / "test" / "good" / f"{i:03d}.png", defect=False)
+                _make_synthetic_bottle(cat / "test" / defect_type / "000.png", defect=True)
+                mask = Image.new("L", (128, 128), 0)
+                ImageDraw.Draw(mask).rectangle((56, 56, 72, 72), fill=255)
+                mask.save(cat / "ground_truth" / defect_type / "000_mask.png")
+
+            out_dir = root / "outputs"
+            run_multi_category_evaluation(
+                data_root=data_root,
+                categories=["bottle", "hazelnut"],
+                output_dir=out_dir,
+            )
+
+            app_path = Path(__file__).resolve().parents[1] / "app.py"
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "INSPECT_DATA_ROOT": str(data_root),
+                    "INSPECT_OUTPUT_DIR": str(out_dir),
+                },
+            ):
+                at = AppTest.from_file(str(app_path), default_timeout=20)
+                at.run()
+                self.assertFalse(at.exception, f"Unexpected app exception: {at.exception}")
+                self.assertEqual(
+                    list(at.selectbox(key="selected_category").options),
+                    ["bottle", "hazelnut"],
+                )
+                self.assertEqual(at.selectbox(key="selected_category").value, "bottle")
+
+                # Select the last test image of bottle (index 4), which is out of bounds for hazelnut (len=2)
+                at.selectbox[1].set_value(4).run()
+                self.assertFalse(at.exception)
+
+                # Switch category to hazelnut and verify clean reset to hazelnut's normal sample (index 1, after "crack")
+                at.selectbox(key="selected_category").set_value("hazelnut").run()
+                self.assertFalse(at.exception, f"Category switch raised: {at.exception}")
+                self.assertIn("hazelnut", at.title[0].value)
+                self.assertEqual(len(at.selectbox[1].options), 2)
+                self.assertEqual(at.selectbox[1].value, 1)
+                self.assertEqual(at.selectbox[2].value, "original")
 
 
 if __name__ == "__main__":

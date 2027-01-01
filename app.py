@@ -14,11 +14,14 @@ sys.path.insert(0, str(Path(__file__).parent / "src"))
 
 from inspect_demo.compare import (
     build_condition_comparison_rows,
+    build_multi_category_overview_rows,
     compare_inspectors_on_image,
     evaluate_single_mode,
+    load_metrics_by_mode,
     load_or_fit_inspector_pair,
+    resolve_category_artifact_paths,
 )
-from inspect_demo.dataset import load_mvtec_category
+from inspect_demo.dataset import discover_mvtec_categories, load_mvtec_category
 from inspect_demo.perturbations import DEFAULT_PERTURBATIONS, apply_perturbation
 
 DATA_ROOT = Path("data/mvtec_ad")
@@ -31,52 +34,27 @@ INSPECTION_MODES = (
 )
 
 
-def _load_metrics_by_mode(
-    paths: tuple[Path, ...],
-) -> tuple[dict[str, object] | None, dict[str, object] | None]:
-    """Load baseline and lighting-normalized metrics JSON reports when present."""
-    baseline_metrics: dict[str, object] | None = None
-    normalized_metrics: dict[str, object] | None = None
-    for path in paths:
-        if not path.exists():
-            continue
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if data.get("normalize_lighting", False):
-            if normalized_metrics is None:
-                normalized_metrics = data
-        elif baseline_metrics is None:
-            baseline_metrics = data
-    return baseline_metrics, normalized_metrics
-
-
 @st.cache_resource
-def load_assets(data_root: Path, output_dir: Path):
-    if not (data_root / "bottle").exists():
+def load_assets(data_root: Path, output_dir: Path, category: str):
+    if not (data_root / category).exists():
         st.error(
-            f"Missing MVTec AD dataset at `{data_root / 'bottle'}`. "
-            "Download `bottle` first (see README.md)."
+            f"Missing MVTec AD dataset at `{data_root / category}`. "
+            f"Download `{category}` first (see README.md)."
         )
         st.stop()
-    train_fit, val_good, test_samples = load_mvtec_category(data_root, "bottle")
+    train_fit, val_good, test_samples = load_mvtec_category(data_root, category)
+    ckpt_paths, metrics_paths = resolve_category_artifact_paths(output_dir, category)
     baseline_inspector, normalized_inspector = load_or_fit_inspector_pair(
         train_paths=[s.path for s in train_fit],
         val_paths=[s.path for s in val_good],
-        checkpoint_paths=(
-            output_dir / "baseline.pt",
-            output_dir / "normalized.pt",
-            output_dir / "normalized" / "baseline.pt",
-        ),
+        checkpoint_paths=ckpt_paths,
     )
-    baseline_metrics, normalized_metrics = _load_metrics_by_mode(
-        (
-            output_dir / "metrics.json",
-            output_dir / "metrics_normalized.json",
-            output_dir / "normalized" / "metrics.json",
-        )
-    )
+    baseline_metrics, normalized_metrics = load_metrics_by_mode(metrics_paths, category=category)
     return (
         baseline_inspector,
         normalized_inspector,
+        train_fit,
+        val_good,
         test_samples,
         baseline_metrics,
         normalized_metrics,
@@ -146,6 +124,19 @@ def _render_single_mode_details(outcome, truth: str, defect_type: str) -> None:
     st.write(f"**Ground Truth:** `{truth}` (`{defect_type}`)")
 
 
+def _evaluate_command_hint(category: str, normalize_lighting: bool = False) -> str:
+    if normalize_lighting:
+        if category == "bottle":
+            return (
+                "PYTHONPATH=src python3 -m inspect_demo.evaluate "
+                "--normalize-lighting --output-dir outputs/normalized"
+            )
+        return f"PYTHONPATH=src python3 -m inspect_demo.evaluate --category {category} --normalize-lighting"
+    if category == "bottle":
+        return "PYTHONPATH=src python3 -m inspect_demo.evaluate"
+    return f"PYTHONPATH=src python3 -m inspect_demo.evaluate --category {category}"
+
+
 def _render_detailed_metrics(metrics: dict[str, object], pert_name: str, key_prefix: str) -> None:
     st.dataframe(_build_condition_rows(metrics["conditions"]), width="stretch", hide_index=True)
 
@@ -184,22 +175,54 @@ def _render_detailed_metrics(metrics: dict[str, object], pert_name: str, key_pre
 
 
 def main() -> None:
-    st.set_page_config(page_title="MVTec AD Bottle Inspection Demo", layout="wide")
-    st.title("MVTec AD Visual Defect Inspection Demo (`bottle`)")
-    st.caption(
-        "PyTorch patch-wise Mahalanobis baseline vs. lighting-normalized mode, "
-        "fitted on normal training images with thresholds calibrated on held-out `val_good`."
-    )
+    st.set_page_config(page_title="MVTec AD Visual Defect Inspection Demo", layout="wide")
 
     data_root = Path(os.environ.get("INSPECT_DATA_ROOT", str(DATA_ROOT)))
     output_dir = Path(os.environ.get("INSPECT_OUTPUT_DIR", str(OUTPUT_DIR)))
+    categories = discover_mvtec_categories(data_root)
+    if not categories:
+        st.error(
+            f"No MVTec AD categories found under `{data_root}`. "
+            "Download one or more categories (e.g., `bottle`, `hazelnut`, `metal_nut`, `pill`) "
+            "first (see README.md)."
+        )
+        st.stop()
+
+    env_category = os.environ.get("INSPECT_CATEGORY")
+    if env_category in categories:
+        default_category = env_category
+    elif "bottle" in categories:
+        default_category = "bottle"
+    else:
+        default_category = categories[0]
+
+    title_col, cat_col = st.columns([3.2, 1.0])
+    with cat_col:
+        category = st.selectbox(
+            "MVTec AD Category",
+            options=categories,
+            index=categories.index(default_category),
+            key="selected_category",
+        )
+    with title_col:
+        st.title(f"MVTec AD Visual Defect Inspection Demo (`{category}`)")
+
     (
         baseline_inspector,
         normalized_inspector,
+        train_fit,
+        val_good,
         test_samples,
         baseline_metrics,
         normalized_metrics,
-    ) = load_assets(data_root, output_dir)
+    ) = load_assets(data_root, output_dir, category)
+
+    defect_types = sorted({s.defect_type for s in test_samples if s.label == 1})
+    st.caption(
+        f"PyTorch patch-wise Mahalanobis baseline vs. lighting-normalized mode on `{category}` "
+        f"(`train_fit={len(train_fit)}`, `val_good={len(val_good)}`, `test={len(test_samples)}`, "
+        f"defect types: {', '.join(defect_types) if defect_types else 'none'})."
+    )
 
     good_samples = [s for s in test_samples if s.label == 0]
     defect_samples = [s for s in test_samples if s.label == 1]
@@ -217,7 +240,12 @@ def main() -> None:
                     default_missed_idx = i
                     break
 
-    if "selected_idx" not in st.session_state:
+    if st.session_state.get("active_category") != category:
+        st.session_state.active_category = category
+        st.session_state.selected_idx = default_normal_idx
+        st.session_state.selected_pert = "original"
+
+    if "selected_idx" not in st.session_state or st.session_state.selected_idx >= len(test_samples):
         st.session_state.selected_idx = default_normal_idx
     if "selected_pert" not in st.session_state:
         st.session_state.selected_pert = "original"
@@ -396,15 +424,27 @@ def main() -> None:
             _render_detailed_metrics(only_metrics, pert_name=pert_name, key_prefix="single")
             if baseline_metrics is None:
                 st.caption(
-                    "Tip: Run `PYTHONPATH=src python3 -m inspect_demo.evaluate` to also load "
+                    f"Tip: Run `{_evaluate_command_hint(category)}` to also load "
                     "Baseline aggregate metrics."
                 )
             else:
                 st.caption(
-                    "Tip: Run `PYTHONPATH=src python3 -m inspect_demo.evaluate "
-                    "--normalize-lighting --output-dir outputs/normalized` to also load "
-                    "Lighting-Normalized aggregate metrics."
+                    f"Tip: Run `{_evaluate_command_hint(category, normalize_lighting=True)}` "
+                    "to also load Lighting-Normalized aggregate metrics."
                 )
+    else:
+        st.divider()
+        st.info(
+            f"No precomputed aggregate metrics found for `{category}`. "
+            f"Inspectors were fitted in memory; run `{_evaluate_command_hint(category)}` "
+            "to save `metrics.json` and checkpoints."
+        )
+
+    overview_rows = build_multi_category_overview_rows(output_dir, categories)
+    if len(overview_rows) > 1:
+        st.divider()
+        st.subheader("Multi-Category Overview (`original` condition)")
+        st.dataframe(overview_rows, width="stretch", hide_index=True)
 
 
 if __name__ == "__main__":

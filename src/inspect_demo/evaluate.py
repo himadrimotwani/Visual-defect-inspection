@@ -12,7 +12,7 @@ import numpy as np
 from PIL import Image
 from sklearn.metrics import auc, average_precision_score, roc_auc_score, roc_curve
 
-from inspect_demo.dataset import Sample, load_mvtec_category
+from inspect_demo.dataset import Sample, discover_mvtec_categories, load_mvtec_category
 from inspect_demo.model import PatchInspector, PatchKNNInspector, PatchMahalanobisInspector
 from inspect_demo.perturbations import (
     DEFAULT_PERTURBATIONS,
@@ -535,6 +535,113 @@ def run_benchmark(
     return benchmark_report
 
 
+def run_multi_category_evaluation(
+    data_root: Path,
+    categories: Sequence[str],
+    output_dir: Path = Path("outputs"),
+    val_fraction: float = 0.2,
+    quantile: float = 0.95,
+    normalize_lighting: bool = False,
+    detector: str = "mahalanobis",
+    include_unaligned: bool = False,
+    max_memory_patches: int = 4096,
+    n_neighbors: int = 3,
+    benchmark: bool = False,
+    per_category_subdir: str | None = None,
+) -> dict[str, object]:
+    """Run evaluation or benchmarking across multiple MVTec AD categories."""
+    unique_categories = list(dict.fromkeys(categories))
+    if not unique_categories:
+        raise ValueError("At least one category must be provided for multi-category evaluation.")
+
+    entries: list[dict[str, object]] = []
+    reports: dict[str, dict[str, object]] = {}
+
+    for cat in unique_categories:
+        cat_out_dir = output_dir / cat / per_category_subdir if per_category_subdir else output_dir / cat
+        if benchmark:
+            bench = run_benchmark(
+                data_root=data_root,
+                category=cat,
+                output_dir=cat_out_dir,
+                val_fraction=val_fraction,
+                quantile=quantile,
+                normalize_lighting=normalize_lighting,
+                include_unaligned=True,
+                max_memory_patches=max_memory_patches,
+                n_neighbors=n_neighbors,
+            )
+            reports[cat] = bench
+            comp = bench["comparison"]
+            orig = next((r for r in comp if r["condition"] == "original"), comp[0])
+            rot90 = next((r for r in comp if r["condition"] == "rotate_90"), None)
+            entries.append(
+                {
+                    "category": cat,
+                    "splits": bench["splits"],
+                    "detectors": bench["detectors"],
+                    "benchmark_path": str(cat_out_dir / "benchmark.json"),
+                    "original": orig,
+                    "rotate_90": rot90,
+                    "mean_mahalanobis_auroc": float(np.mean([r["mahalanobis_auroc"] for r in comp])),
+                    "mean_knn_auroc": float(np.mean([r["knn_auroc"] for r in comp])),
+                }
+            )
+        else:
+            report = run_evaluation(
+                data_root=data_root,
+                category=cat,
+                output_dir=cat_out_dir,
+                val_fraction=val_fraction,
+                quantile=quantile,
+                normalize_lighting=normalize_lighting,
+                detector=detector,
+                include_unaligned=include_unaligned,
+                max_memory_patches=max_memory_patches,
+                n_neighbors=n_neighbors,
+            )
+            reports[cat] = report
+            conditions = report["conditions"]
+            orig = next((c for c in conditions if c["condition"] == "original"), conditions[0])
+            pix_aurocs = [c["pixel_auroc"] for c in conditions if c.get("pixel_auroc") is not None]
+            entries.append(
+                {
+                    "category": cat,
+                    "detector": report["detector"],
+                    "normalize_lighting": report["normalize_lighting"],
+                    "splits": report["splits"],
+                    "threshold": report["calibration"]["threshold"],
+                    "model_path": report["model_path"],
+                    "metrics_path": str(cat_out_dir / "metrics.json"),
+                    "original": {
+                        "auroc": orig["auroc"],
+                        "average_precision": orig["average_precision"],
+                        "pixel_auroc": orig["pixel_auroc"],
+                        "best_pixel_iou": orig["best_pixel_iou"],
+                        "thresholded_pixel_iou": orig["thresholded_pixel_iou"],
+                        "false_reject_rate": orig["false_reject_rate"],
+                        "true_positive_rate": orig["true_positive_rate"],
+                    },
+                    "mean_auroc": float(np.mean([c["auroc"] for c in conditions])),
+                    "mean_pixel_auroc": float(np.mean(pix_aurocs)) if pix_aurocs else None,
+                    "mean_frr": float(np.mean([c["false_reject_rate"] for c in conditions])),
+                    "mean_tpr": float(np.mean([c["true_positive_rate"] for c in conditions])),
+                }
+            )
+
+    summary = {
+        "mode": "benchmark" if benchmark else "evaluation",
+        "detector": "benchmark" if benchmark else detector,
+        "normalize_lighting": normalize_lighting,
+        "categories": entries,
+        "reports": reports,
+    }
+    output_dir.mkdir(parents=True, exist_ok=True)
+    summary_name = "multi_category_benchmark.json" if benchmark else "multi_category_summary.json"
+    (output_dir / summary_name).write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
+
+
 def _fmt_opt(value: float | None, width: int = 6) -> str:
     return f"{value:{width}.3f}" if value is not None else f"{'N/A':>{width}s}"
 
@@ -589,11 +696,67 @@ def _print_condition_table(report: dict[str, object]) -> None:
                 )
 
 
+def _print_multi_category_table(summary: dict[str, object]) -> None:
+    print(f"Multi-Category Summary ({summary['mode']}, normalize_lighting={summary['normalize_lighting']})")
+    if summary["mode"] == "benchmark":
+        print("-" * 102)
+        print(
+            f"{'Category':14s} | {'Train':>5s} | {'Test':>5s} | {'OrigMah':>7s} | {'OrigKNN':>7s} | "
+            f"{'RotMahFRR':>9s} | {'RotKNNFRR':>9s} | {'MeanMah':>7s} | {'MeanKNN':>7s}"
+        )
+        print("-" * 102)
+        for row in summary["categories"]:
+            orig = row["original"]
+            rot90 = row.get("rotate_90") or {}
+            splits = row["splits"]
+            print(
+                f"{row['category']:14s} | {splits['train_fit']:5d} | {splits['test_total']:5d} | "
+                f"{orig['mahalanobis_auroc']:7.3f} | {orig['knn_auroc']:7.3f} | "
+                f"{_fmt_opt(rot90.get('mahalanobis_frr'), 9)} | "
+                f"{_fmt_opt(rot90.get('knn_frr'), 9)} | "
+                f"{row['mean_mahalanobis_auroc']:7.3f} | {row['mean_knn_auroc']:7.3f}"
+            )
+        return
+
+    print("-" * 108)
+    print(
+        f"{'Category':14s} | {'Train':>5s} | {'Test':>5s} | {'Thr':>7s} | {'OrigAUC':>7s} | "
+        f"{'OrigPix':>7s} | {'OrigFRR':>7s} | {'OrigTPR':>7s} | {'MeanAUC':>7s} | {'MeanFRR':>7s}"
+    )
+    print("-" * 108)
+    for row in summary["categories"]:
+        orig = row["original"]
+        splits = row["splits"]
+        print(
+            f"{row['category']:14s} | {splits['train_fit']:5d} | {splits['test_total']:5d} | "
+            f"{row['threshold']:7.3f} | {orig['auroc']:7.3f} | "
+            f"{_fmt_opt(orig.get('pixel_auroc'), 7)} | "
+            f"{orig['false_reject_rate']:7.3f} | {orig['true_positive_rate']:7.3f} | "
+            f"{row['mean_auroc']:7.3f} | {row['mean_frr']:7.3f}"
+        )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Evaluate PyTorch MVTec AD inspection detectors.")
     parser.add_argument("--data-root", type=Path, default=Path("data/mvtec_ad"))
     parser.add_argument("--category", type=str, default="bottle")
-    parser.add_argument("--output-dir", type=Path, default=Path("outputs"))
+    parser.add_argument(
+        "--categories",
+        nargs="+",
+        default=None,
+        help="Evaluate multiple MVTec AD categories (e.g. --categories bottle hazelnut metal_nut).",
+    )
+    parser.add_argument(
+        "--all-categories",
+        action="store_true",
+        help="Discover and evaluate all MVTec AD categories present under --data-root.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Output directory (defaults to outputs/ for bottle, outputs/<category>/ for other categories).",
+    )
     parser.add_argument("--val-fraction", type=float, default=0.2)
     parser.add_argument("--quantile", type=float, default=0.95)
     parser.add_argument(
@@ -632,11 +795,58 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    if args.all_categories and args.categories:
+        parser.error("Pass either --all-categories or --categories, not both.")
+
+    if args.all_categories:
+        selected_categories = discover_mvtec_categories(args.data_root)
+        if not selected_categories:
+            parser.error(f"No MVTec AD categories found under {args.data_root}")
+    elif args.categories:
+        selected_categories = list(dict.fromkeys(args.categories))
+    else:
+        selected_categories = None
+
+    if selected_categories is not None:
+        base_out = args.output_dir if args.output_dir is not None else Path("outputs")
+        subdir = (
+            "normalized"
+            if args.output_dir is None and args.normalize_lighting and not args.benchmark
+            else ("benchmark" if args.output_dir is None and args.benchmark else None)
+        )
+        summary = run_multi_category_evaluation(
+            data_root=args.data_root,
+            categories=selected_categories,
+            output_dir=base_out,
+            val_fraction=args.val_fraction,
+            quantile=args.quantile,
+            normalize_lighting=args.normalize_lighting,
+            detector=args.detector,
+            include_unaligned=args.include_unaligned,
+            max_memory_patches=args.max_memory_patches,
+            n_neighbors=args.n_neighbors,
+            benchmark=args.benchmark,
+            per_category_subdir=subdir,
+        )
+        _print_multi_category_table(summary)
+        return 0
+
+    if args.output_dir is not None:
+        single_out = args.output_dir
+    elif args.category == "bottle":
+        single_out = Path("outputs")
+    elif args.benchmark:
+        single_out = Path("outputs") / args.category / "benchmark"
+    elif args.normalize_lighting:
+        single_out = Path("outputs") / args.category / "normalized"
+    else:
+        single_out = Path("outputs") / args.category
+
     if args.benchmark:
         bench = run_benchmark(
             data_root=args.data_root,
             category=args.category,
-            output_dir=args.output_dir,
+            output_dir=single_out,
             val_fraction=args.val_fraction,
             quantile=args.quantile,
             normalize_lighting=args.normalize_lighting,
@@ -669,7 +879,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     report = run_evaluation(
         data_root=args.data_root,
         category=args.category,
-        output_dir=args.output_dir,
+        output_dir=single_out,
         val_fraction=args.val_fraction,
         quantile=args.quantile,
         normalize_lighting=args.normalize_lighting,

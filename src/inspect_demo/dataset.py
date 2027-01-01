@@ -8,6 +8,24 @@ from typing import Literal
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
 
+MVTEC_CATEGORIES: tuple[str, ...] = (
+    "bottle",
+    "cable",
+    "capsule",
+    "carpet",
+    "grid",
+    "hazelnut",
+    "leather",
+    "metal_nut",
+    "pill",
+    "screw",
+    "tile",
+    "toothbrush",
+    "transistor",
+    "wood",
+    "zipper",
+)
+
 
 @dataclass(frozen=True)
 class Sample:
@@ -30,6 +48,27 @@ def _list_images(directory: Path) -> list[Path]:
     return sorted(
         p for p in directory.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
     )
+
+
+def discover_mvtec_categories(data_root: Path) -> list[str]:
+    """Return sorted MVTec AD category names present under ``data_root``."""
+    if not data_root.exists() or not data_root.is_dir():
+        return []
+    categories: list[str] = []
+    for entry in sorted(data_root.iterdir()):
+        if not entry.is_dir() or entry.name.startswith("."):
+            continue
+        train_good_dir = entry / "train" / "good"
+        test_dir = entry / "test"
+        if not (train_good_dir.is_dir() and test_dir.is_dir()):
+            continue
+        has_train = bool(_list_images(train_good_dir))
+        has_test = any(
+            bool(_list_images(sub)) for sub in test_dir.iterdir() if sub.is_dir()
+        )
+        if has_train and has_test:
+            categories.append(entry.name)
+    return categories
 
 
 def load_mvtec_category(
